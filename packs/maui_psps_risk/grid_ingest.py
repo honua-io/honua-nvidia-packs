@@ -1275,7 +1275,7 @@ def build_maui_grid_base(
     *,
     query_live_osm: bool = True,
     query_live_tmks: bool = True,
-    allowed_hosts: tuple[str, ...] = MAUI_GRID_ALLOWED_HOSTS,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build ``maui_grid_base.json`` with DEM-sampled spans, switches, TMKs & critical assets."""
     grid = spec or MauiTerrainSpec()

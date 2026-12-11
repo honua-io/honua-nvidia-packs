@@ -869,7 +869,7 @@ def build_maui_fire_weather(
     *,
     now: datetime | None = None,
     use_live_wrf: bool = True,
-    allowed_hosts: tuple[str, ...] = MAUI_FIRE_WEATHER_ALLOWED_HOSTS,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Build live Maui fire-weather payload (WRF + Earth-2 + span winds + 3D Venturi field)."""
     grid = spec or MauiTerrainSpec()

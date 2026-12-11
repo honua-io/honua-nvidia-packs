@@ -142,6 +142,46 @@ def test_netguard_enforces_maui_psps_allowlists() -> None:
             validate_outbound_https_url(bad, allowed_hosts=all_allowed, resolve_dns=False)
 
 
+def test_maui_psps_entrypoints_respect_honua_allowed_stac_hosts_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HONUA_ALLOWED_STAC_HOSTS must override default hosts in build_maui_grid_base & build_maui_fire_weather."""
+    import urllib.request
+
+    from packs.maui_psps_risk.fire_weather import build_maui_fire_weather
+    from packs.maui_psps_risk.grid_ingest import build_maui_grid_base
+
+    # Guard against any real socket/HTTP call if allowlist check were bypassed
+    def _fail_if_opened(*args, **kwargs):  # noqa: ANN001, ANN002
+        raise AssertionError("Outbound HTTP request should have been rejected by HONUA_ALLOWED_STAC_HOSTS")
+
+    monkeypatch.setattr(urllib.request, "build_opener", _fail_if_opened)
+    monkeypatch.setenv("HONUA_ALLOWED_STAC_HOSTS", "only-operator-approved.example.com")
+
+    spec = MauiTerrainSpec(nx=16, ny=12)
+    elev = np.full((spec.ny, spec.nx), 120.0, dtype=np.float32)
+
+    grid_doc = build_maui_grid_base(
+        elev,
+        spec,
+        query_live_osm=True,
+        query_live_tmks=True,
+    )
+    assert grid_doc["provenance"]["osm"]["status"] == "verified_maui_corridor_fallback"
+    assert "not in the allowed" in (grid_doc["provenance"]["osm"].get("fallbackReason") or "")
+    assert grid_doc["summary"]["liveTmkCircuitsQueried"] == 0
+    assert grid_doc["provenance"]["tmkStatus"] == "fallback"
+
+    fw_doc = build_maui_fire_weather(
+        elev,
+        grid_doc["spans"][:2],
+        spec,
+        use_live_wrf=True,
+    )
+    assert fw_doc["pacioosWrf"]["status"] == "fallback"
+    assert "not in the allowed" in (fw_doc["pacioosWrf"].get("fallbackReason") or "")
+
+
 def test_terrain_spec_coordinates_and_nan_filler() -> None:
     spec = MauiTerrainSpec()
     assert spec.bbox == MAUI_BBOX
