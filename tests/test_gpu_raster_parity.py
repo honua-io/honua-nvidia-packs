@@ -635,11 +635,30 @@ def test_zonal_statistics_parity_multi_tile_and_formats(tmp_path: Path) -> None:
         device="auto",
     )
     assert res_b64.populated_zone_count == 6
-    # Mean values after EPSG:32604 -> 4326 -> 32604 round-trip remain virtually identical
-    for rec in res_b64.records:
+    # Exact parity against the same WGS84 -> EPSG:32604 round-tripped geometries
+    zones_rt = gpd.GeoDataFrame.from_features(
+        json.loads(geojson_str)["features"], crs="EPSG:4326"
+    ).to_crs("EPSG:32604")
+    rt_mask = rasterize(
+        [(geom, idx + 1) for idx, geom in enumerate(zones_rt.geometry)],
+        out_shape=dem.shape,
+        transform=transform,
+        fill=0,
+        dtype=np.int32,
+        all_touched=False,
+    )
+    for idx, rec in enumerate(res_b64.records):
+        rt_vals = dem[valid & (rt_mask == (idx + 1))].astype(np.float64)
+        assert rec["count"] == int(rt_vals.size)
+        if rt_vals.size > 0:
+            assert abs(float(rec["mean"]) - float(np.mean(rt_vals))) < 1e-4
+
+        # Pre-roundtrip UTM sanity check: Z-07-TRIANGLE edges pass through 10 exact
+        # pixel centers (gcd(25, 65)=5, gcd(35, 55)=5), so ULP-level PROJ differences
+        # across GDAL/PROJ builds can flip up to 10 boundary pixels.
         exp = expected[rec["zone_id"]]
         if exp["count"] > 0:
-            assert abs(rec["count"] - exp["count"]) <= 2
+            assert abs(rec["count"] - exp["count"]) <= 10
             assert abs(float(rec["mean"]) - float(exp["mean"])) < 1.0
 
 
