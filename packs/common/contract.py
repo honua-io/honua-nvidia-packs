@@ -315,7 +315,13 @@ def cli_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     raw_params = args.params_json.strip()
-    if raw_params and Path(raw_params).is_file():
+    is_params_file = False
+    if raw_params and not raw_params.startswith(("{", "[")):
+        try:
+            is_params_file = Path(raw_params).is_file()
+        except OSError:
+            is_params_file = False
+    if is_params_file:
         params = json.loads(Path(raw_params).read_text(encoding="utf-8"))
     else:
         params = json.loads(raw_params or "{}")

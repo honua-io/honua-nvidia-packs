@@ -1091,3 +1091,54 @@ def test_tiled_cog_writer_uncompressed_staging_and_resampling(tmp_path: Path) ->
         np.testing.assert_array_equal(src.read(1), arr)
         assert src.compression is not None
 
+
+def test_load_zones_base64_long_and_slash_without_stat_and_strict_local(
+    tmp_path: Path,
+) -> None:
+    from packs.common.netguard import LocalPathRejectedError
+    from packs.gpu_raster_ops.kernels_zonal import load_zones_geodataframe
+
+    # Craft a GeoJSON whose base64 encoding is > 512 bytes AND contains '/'
+    # (note: '???' encodes to 'Pz8/' in standard base64).
+    features = [
+        {
+            "type": "Feature",
+            "properties": {"zone_id": f"Z-{i:02d}-???-{i * 7}"},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[
+                    [-156.5 + i * 0.001, 20.8],
+                    [-156.49 + i * 0.001, 20.8],
+                    [-156.49 + i * 0.001, 20.81],
+                    [-156.5 + i * 0.001, 20.81],
+                    [-156.5 + i * 0.001, 20.8],
+                ]],
+            },
+        }
+        for i in range(6)
+    ]
+    geojson_str = json.dumps({"type": "FeatureCollection", "features": features})
+    b64_payload = base64.b64encode(geojson_str.encode("utf-8")).decode("ascii")
+    assert len(b64_payload) > 512
+    assert "/" in b64_payload
+
+    gdf, zone_ids = load_zones_geodataframe(
+        b64_payload,
+        zone_id_field="zone_id",
+        workdir=tmp_path / "workdir",
+        strict_local=True,
+    )
+    assert len(gdf) == 6
+    assert zone_ids[0] == "Z-00-???-0"
+
+    # Strict local path confinement still rejects out-of-workdir local paths
+    outside = tmp_path / "outside.geojson"
+    outside.write_text(geojson_str, encoding="utf-8")
+    with pytest.raises(LocalPathRejectedError):
+        load_zones_geodataframe(
+            str(outside),
+            workdir=tmp_path / "workdir",
+            strict_local=True,
+        )
+
+

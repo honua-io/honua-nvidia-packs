@@ -86,6 +86,23 @@ class ZonalStatsRunResult:
     overlap_layers_max: int = 1
 
 
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _try_decode_base64_geojson(raw_str: str) -> gpd.GeoDataFrame | None:
+    """Decode base64-encoded GeoJSON in memory without touching the filesystem."""
+    try:
+        decoded = base64.b64decode(raw_str, validate=True).decode("utf-8")
+        obj = json.loads(decoded)
+        return _geojson_obj_to_gdf(obj)
+    except Exception:
+        return None
+
+
 def load_zones_geodataframe(
     zones_input: str | Path | dict[str, Any] | gpd.GeoDataFrame,
     *,
@@ -101,33 +118,30 @@ def load_zones_geodataframe(
         gdf = _geojson_obj_to_gdf(zones_input)
     elif isinstance(zones_input, (str, Path)):
         raw_str = str(zones_input).strip()
-        if raw_str.startswith("{") or raw_str.startswith("["):
+        if isinstance(zones_input, str) and (raw_str.startswith("{") or raw_str.startswith("[")):
             gdf = _geojson_obj_to_gdf(json.loads(raw_str))
         else:
-            p = Path(raw_str)
-            # Detect base64-encoded GeoJSON before touching the filesystem
-            looks_like_path = isinstance(zones_input, Path) or p.is_file() or (
-                "/" in raw_str or "\\" in raw_str or raw_str.lower().endswith((".parquet", ".geoparquet", ".pq", ".geojson", ".json", ".gpkg", ".shp"))
+            # Try base64-encoded GeoJSON purely in memory before touching the filesystem
+            # (avoids ENAMETOOLONG on long payloads in Python 3.12+ and handles '/' in base64).
+            decoded_gdf = (
+                None if isinstance(zones_input, Path) else _try_decode_base64_geojson(raw_str)
             )
-            if looks_like_path:
+            if decoded_gdf is not None:
+                gdf = decoded_gdf
+            else:
+                p = Path(raw_str)
                 validated_p = validate_local_input_path(
                     p, workdir=workdir, inputs=inputs, strict=strict_local
                 )
-                if not validated_p.is_file():
-                    raise FileNotFoundError(f"Zones file does not exist: {validated_p}")
+                if not _safe_is_file(validated_p):
+                    raise FileNotFoundError(
+                        f"Zones input is neither an existing file nor valid inline/base64 GeoJSON: {raw_str[:80]!r}"
+                    )
                 suffix = validated_p.suffix.lower()
                 if suffix in {".parquet", ".geoparquet", ".pq"}:
                     gdf = gpd.read_parquet(validated_p)
                 else:
                     gdf = gpd.read_file(validated_p)
-            else:
-                try:
-                    decoded = base64.b64decode(raw_str, validate=True).decode("utf-8")
-                    gdf = _geojson_obj_to_gdf(json.loads(decoded))
-                except Exception as exc:
-                    raise FileNotFoundError(
-                        f"Zones input is neither an existing file nor valid inline/base64 GeoJSON: {raw_str[:80]!r}"
-                    ) from exc
     else:
         raise ValueError(f"Unsupported zones input type: {type(zones_input).__name__}")
 
