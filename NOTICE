@@ -1,0 +1,70 @@
+Honua NVIDIA GeoAI Geoprocessing Packs (`honua-nvidia-packs`)
+Copyright 2026 Honua contributors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+================================================================================
+Third-Party Software, Model & Open-Data Notices
+================================================================================
+
+This repository integrates with or references the following open-source
+software libraries, foundation models, and public geospatial datasets. Their
+respective license and attribution terms apply independently of the Apache-2.0
+code in this repository.
+
+1. OpenStreetMap (ODbL 1.0)
+   - Overhead power-corridor and substation summaries queried via Overpass API
+     in `packs/maui_psps_risk/` contain data from OpenStreetMap.
+   - Attribution: © OpenStreetMap contributors.
+   - License: Open Database License (ODbL) 1.0
+     (https://www.openstreetmap.org/copyright).
+
+2. Copernicus DEM GLO-30 & Copernicus Sentinel-2 L2A (ESA / European Union)
+   - Elevation and multispectral imagery streamed from AWS Open Data
+     (`copernicus-dem-30m.s3.amazonaws.com`, `earth-search.aws.element84.com`,
+     `sentinel-cogs.s3.us-west-2.amazonaws.com`).
+   - Attribution: Contains modified Copernicus Sentinel data and Copernicus
+     DEM GLO-30 (© DLR e.V. 2010–2014 and © Airbus Defence and Space GmbH
+     2014–2018 provided under COPERNICUS by the European Union and ESA; all
+     rights reserved).
+   - License: Copernicus Programme Free and Open Data License.
+
+3. U.S. Geological Survey (USGS The National Map)
+   - Aerial orthophotography (`USGSImageryOnly`) and national elevation
+     products from `basemap.nationalmap.gov` and `prd-tnm.s3.amazonaws.com`.
+   - License: Public Domain (U.S. Government Work).
+
+4. NOAA NCEI, NOAA CO-OPS, Scripps CDIP & PacIOOS
+   - NOAA NCEI 1/9 arc-second Topobathy CUDEM Hawaii (`noaa-nos-coastal-lidar-pds`),
+     NOAA CO-OPS Kahului Station 1615680 (`api.tidesandcurrents.noaa.gov`),
+     NOAA GFS (`nomads.ncep.noaa.gov`): Public Domain (U.S. Government Work).
+   - Scripps Coastal Data Information Program (CDIP Buoy 187 Pauwela,
+     `thredds.cdip.ucsd.edu`): Attribution to Scripps Institution of
+     Oceanography / U.S. Army Corps of Engineers / PacIOOS.
+   - Pacific Islands Ocean Observing System (PacIOOS, University of Hawaiʻi
+     SOEST, `pae-paha.pacioos.hawaii.edu`) SWAN Maui Wave Model and Hawaiʻi
+     WRF Atmospheric Model: Open public ocean/weather observation data.
+
+5. State of Hawaiʻi Statewide GIS Program
+   - Hawaiʻi Coastal 2015 Orthophoto (`geodata.hawaii.gov`) and Maui County
+     TMK parcel open datasets.
+   - License: Public Domain / State of Hawaiʻi Open Data.
+
+6. Clay Foundation Model (`claymodel`)
+   - Source: https://github.com/Clay-foundation/model (Apache License 2.0).
+   - Clay v1.5 checkpoint weights (`clay-v1.5.ckpt`) are staged via SHA-256
+     verified brokered artifacts (not committed to this repository).
+
+7. NVIDIA GeoNeMo & NVIDIA Earth-2 Studio (`earth2studio`)
+   - NVIDIA GeoNeMo (`https://github.com/NVIDIA/GeoNeMo`): Apache License 2.0.
+   - NVIDIA Earth-2 Studio (`earth2studio` library code): Apache License 2.0.
+   - IMPORTANT: Pretrained model checkpoints hosted on NVIDIA NGC (such as
+     `FCNv2_sm`) are governed by their respective NVIDIA Open Model / NGC
+     checkpoint license terms, separate from the Apache-2.0 library code.
+     Operators MUST verify commercial license terms and stage SHA-256-verified
+     checkpoints before enabling model weights in production.
+
+8. Core Python Geospatial & Compute Dependencies
+   - NumPy (BSD-3-Clause), Pandas (BSD-3-Clause), PyTorch (BSD-3-Clause),
+     GDAL/OGR (MIT/X), Rasterio (BSD-3-Clause), GeoPandas (BSD-3-Clause),
+     Shapely (BSD-3-Clause), PyProj (MIT), PyArrow (Apache-2.0).

@@ -1,0 +1,87 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.gpu.raster_ops",
+  "ogcProcessId": "honua.gpu.raster_ops",
+  "gpServerTaskName": "GpuRasterOps",
+  "skillName": "honua-gpu-raster-ops",
+  "title": "GPU-Accelerated Raster & Surface Geoprocessing Pilot Pack",
+  "category": "raster.gpu",
+  "description": "Server-governed PyTorch CUDA/CPU raster and terrain geoprocessing pack supporting surface.hillshade (Horn 3x3 illumination), surface.viewshed (radial line-of-sight with Earth curvature and atmospheric refraction), and raster.zonal-statistics (tiled polygon rasterization with vectorized scatter_reduce aggregations) over Cloud Optimized GeoTIFFs with strict NoData propagation and 3-layer provenance.",
+  "runtimeProfile": "gpu-nvidia",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.gpu_queue_arn",
+  "entrypoint": "packs.gpu_raster_ops.tool:execute",
+  "supportedOperations": [
+    "surface.hillshade",
+    "surface.viewshed",
+    "raster.zonal-statistics"
+  ],
+  "resources": {
+    "gpuCount": 1,
+    "vcpus": 4,
+    "memoryMib": 14336,
+    "shmMib": 8192,
+    "timeoutSeconds": 1800
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 25000,
+    "maxEstimatedTiles": 1024,
+    "tileSizePx": 2048,
+    "pixelResolutionM": 3,
+    "maxTimeoutSeconds": 1800,
+    "fixedGpuCount": 1,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.15,
+    "fixedStartupOverheadSeconds": 90,
+    "requiredStacItemCount": 0
+  },
+  "allowedOutboundHosts": [
+    "earth-search.aws.element84.com",
+    "sentinel-cogs.s3.us-west-2.amazonaws.com",
+    "copernicus-dem-30m.s3.amazonaws.com",
+    "noaa-nos-coastal-lidar-pds.s3.amazonaws.com",
+    "prd-tnm.s3.amazonaws.com"
+  ],
+  "parameters": [
+    {
+      "name": "operation",
+      "type": "string",
+      "required": true,
+      "allowedValues": [
+        "surface.hillshade",
+        "surface.viewshed",
+        "raster.zonal-statistics"
+      ]
+    },
+    { "name": "source", "type": "string", "required": true },
+    { "name": "band", "type": "integer", "default": 1, "min": 1, "required": false },
+    { "name": "tile_px", "type": "integer", "default": 2048, "min": 64, "max": 8192, "required": false },
+    { "name": "device", "type": "string", "default": "auto", "allowedValues": ["auto", "cuda", "cpu"], "required": false },
+    { "name": "compression", "type": "string", "default": "DEFLATE", "allowedValues": ["DEFLATE", "LZW"], "required": false },
+    { "name": "azimuth", "type": "number", "default": 315.0, "min": 0.0, "max": 360.0, "required": false },
+    { "name": "altitude", "type": "number", "default": 45.0, "min": 0.0, "max": 90.0, "required": false },
+    { "name": "z_factor", "type": "number", "default": 1.0, "min": 0.0001, "max": 10000.0, "required": false },
+    { "name": "scale", "type": "number", "default": null, "min": 0.0001, "max": 1000000.0, "required": false },
+    { "name": "output_dtype", "type": "string", "default": "uint8", "allowedValues": ["uint8", "float32"], "required": false },
+    { "name": "compute_edges", "type": "boolean", "default": false, "required": false },
+    { "name": "obs_x", "type": "number", "required": false },
+    { "name": "obs_y", "type": "number", "required": false },
+    { "name": "obs_height_m", "type": "number", "default": 2.0, "min": 0.0, "max": 10000.0, "required": false },
+    { "name": "target_height_m", "type": "number", "default": 0.0, "min": 0.0, "max": 10000.0, "required": false },
+    { "name": "max_distance_m", "type": "number", "required": false },
+    { "name": "refraction_coeff", "type": "number", "default": 0.13, "min": 0.0, "max": 1.0, "required": false },
+    { "name": "zones", "type": "string", "required": false },
+    { "name": "zone_id_field", "type": "string", "required": false },
+    { "name": "all_touched", "type": "boolean", "default": false, "required": false }
+  ],
+  "outputs": [
+    { "name": "hillshade.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff", "optional": true },
+    { "name": "viewshed.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff", "optional": true },
+    { "name": "zonal_stats.parquet", "kind": "Table", "format": "Parquet", "optional": true },
+    { "name": "zonal_stats.json", "kind": "Report", "format": "Json", "optional": true },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}

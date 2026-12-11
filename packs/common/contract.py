@@ -209,32 +209,69 @@ def create_local_context(
     )
 
 
-def _stage_presigned_inputs(raw_json: str, dest_dir: Path) -> dict[str, Path]:
-    """Download pre-signed HTTPS input files (zero AWS IAM creds in container)."""
+DEFAULT_PRESIGNED_MAX_INPUT_BYTES = 256 * 1024 * 1024  # 256 MiB bounded input stage cap
+DEFAULT_PRESIGNED_HOST_SUFFIXES: tuple[str, ...] = (".amazonaws.com",)
+
+
+def _presigned_allowlist() -> tuple[frozenset[str] | None, tuple[str, ...] | None]:
+    """Resolve host allowlist for presigned input/output URLs."""
+    from .netguard import parse_allowed_hosts
+
+    raw = os.environ.get("HONUA_ALLOWED_PRESIGNED_HOSTS")
+    if raw is not None:
+        return parse_allowed_hosts(raw), None
+    return None, DEFAULT_PRESIGNED_HOST_SUFFIXES
+
+
+def _stage_presigned_inputs(
+    raw_json: str,
+    dest_dir: Path,
+    *,
+    max_input_bytes: int | None = None,
+    resolve_dns: bool = True,
+) -> dict[str, Path]:
+    """Download pre-signed HTTPS input files via netguard (no redirects, bounded reads)."""
     if not raw_json.strip():
         return {}
-    import urllib.request
+    from .netguard import https_fetch_bytes
+
+    cap = max_input_bytes or int(
+        os.environ.get("HONUA_MAX_PRESIGNED_INPUT_BYTES", str(DEFAULT_PRESIGNED_MAX_INPUT_BYTES))
+    )
+    allowed_hosts, allowed_suffixes = _presigned_allowlist()
 
     mapping = json.loads(raw_json)
     dest_dir.mkdir(parents=True, exist_ok=True)
     staged: dict[str, Path] = {}
     for name, url in mapping.items():
-        if not name or any(ch in name for ch in "/\\:"):
+        if not name or any(ch in name for ch in "/\\:") or name in {".", ".."}:
             raise ValueError(f"Invalid input filename: {name!r}")
         target = dest_dir / name
-        req = urllib.request.Request(str(url), headers={"User-Agent": "honua-nvidia-packs/0.1"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            target.write_bytes(resp.read())
+        data = https_fetch_bytes(
+            str(url),
+            allowed_hosts=allowed_hosts,
+            allowed_host_suffixes=allowed_suffixes,
+            timeout=120.0,
+            max_bytes=cap,
+            resolve_dns=resolve_dns,
+        )
+        target.write_bytes(data)
         staged[name] = target
     return staged
 
 
-def _upload_presigned_outputs(raw_json: str, sink: OutputSink) -> dict[str, int]:
-    """Upload staged artifacts via pre-signed HTTPS PUT URLs (credential-free Option A)."""
+def _upload_presigned_outputs(
+    raw_json: str,
+    sink: OutputSink,
+    *,
+    resolve_dns: bool = True,
+) -> dict[str, int]:
+    """Upload staged artifacts via netguard HTTPS PUT (no redirects, bounded size)."""
     if not raw_json.strip():
         return {}
-    import urllib.request
+    from .netguard import https_put_bytes
 
+    allowed_hosts, allowed_suffixes = _presigned_allowlist()
     mapping = json.loads(raw_json)
     uploaded: dict[str, int] = {}
     for artifact in sink.artifacts:
@@ -242,14 +279,15 @@ def _upload_presigned_outputs(raw_json: str, sink: OutputSink) -> dict[str, int]
         if not put_url:
             continue
         data = artifact.path.read_bytes()
-        req = urllib.request.Request(
+        uploaded[artifact.name] = https_put_bytes(
             str(put_url),
-            data=data,
-            method="PUT",
-            headers={"Content-Type": "application/octet-stream"},
+            data,
+            allowed_hosts=allowed_hosts,
+            allowed_host_suffixes=allowed_suffixes,
+            timeout=120.0,
+            max_bytes=sink.max_total_bytes,
+            resolve_dns=resolve_dns,
         )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            uploaded[artifact.name] = int(getattr(resp, "status", 200))
     return uploaded
 
 

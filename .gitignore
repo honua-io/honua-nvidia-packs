@@ -2,11 +2,15 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.ruff_cache/
 dist/
 build/
 *.egg-info/
 node_modules/
-poc/viewer/dist/
+uv.lock
+poc/*/dist/
+poc/*/public/data/*
+poc/gpu_raster_bench/out/
 poc/lahaina_2023/out/
 poc/lahaina_2023/out_*/
 poc/lahaina_2023/runs/

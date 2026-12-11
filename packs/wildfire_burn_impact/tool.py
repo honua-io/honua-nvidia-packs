@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +29,16 @@ from rasterio.windows import from_bounds
 from shapely.geometry import box, shape
 
 from ..common.contract import GpContextProtocol, GpResult
-from ..common.netguard import fetch_allowed_json_bytes, validate_outbound_https_url
-from ..common.provenance import ProvenanceBuilder, sha256_file
+from ..common.netguard import (
+    fetch_allowed_json_bytes,
+    hardened_gdal_env,
+    reject_vsi_prefix,
+    validate_local_input_path,
+    validate_outbound_https_url,
+)
+from ..common.provenance import ProvenanceBuilder
 from ..common.tiling import iter_cog_windows, stitch_tile_mosaic
-from ..common.weights import resolve_model_weights
+from ..common.weights import resolve_model_weights, verify_checkpoint_sha256
 from .model import (
     SENTINEL2_10BANDS,
     SENTINEL2_BANDS,
@@ -45,15 +52,28 @@ PROCESS_ID = "nvidia.geonemo.wildfire_burn_impact"
 SLIVER_AREA_PCT_THRESHOLD = 10.0
 SLIVER_PENETRATION_METERS = 5.0
 CLOUD_UNCERTAINTY_THRESHOLD = 0.12
+MIN_TILE_PX = 256
+MAX_TILE_PX = 2048
+MIN_HALO_PX = 0
+MAX_HALO_PX = 128
+DEFAULT_CLAY_WEIGHTS_SHA256 = "sha256:21432069250b9b3fc6312d429805be1b5a044b6d8a6427182d394b0030b8cc93"
 
 
-def _fetch_stac_item_assets(item_url: str) -> tuple[str, str, dict[str, str], dict[str, tuple[float, float]]]:
+def _fetch_stac_item_assets(
+    item_url: str,
+    *,
+    workdir: Path | None = None,
+    inputs: Any = None,
+) -> tuple[str, str, dict[str, str], dict[str, tuple[float, float]]]:
     """Fetch a STAC Item JSON (local path or allowlisted HTTPS URL) and return (item_id, datetime, band_hrefs, band_scale_offset)."""
-    p = Path(item_url)
-    if p.is_file():
-        item = json.loads(p.read_text(encoding="utf-8"))
+    raw = str(item_url).strip()
+    reject_vsi_prefix(raw)
+    p = Path(raw)
+    if "://" not in raw and p.is_file():
+        validated_p = validate_local_input_path(p, workdir=workdir, inputs=inputs)
+        item = json.loads(validated_p.read_text(encoding="utf-8"))
     else:
-        raw_bytes = fetch_allowed_json_bytes(item_url, timeout=30.0)
+        raw_bytes = fetch_allowed_json_bytes(raw, timeout=30.0)
         item = json.loads(raw_bytes.decode("utf-8"))
 
     item_id = str(item.get("id", p.stem or "stac-item"))
@@ -110,7 +130,7 @@ def _read_multiband_local_raster(
     path: Path,
 ) -> tuple[np.ndarray, np.ndarray | None, Affine, Any]:
     """Read a local 6-band (optional 7th SCL band) GeoTIFF into normalized float32 reflectance."""
-    with rasterio.open(path) as src:
+    with hardened_gdal_env(), rasterio.open(path) as src:
         count = src.count
         if count < 6:
             raise ValueError(f"Expected >= 6 Sentinel-2 bands in {path}; got {count}.")
@@ -126,73 +146,81 @@ def _read_stac_cog_aoi(
     band_hrefs: dict[str, str],
     aoi_geom_wgs84: Any,
     scale_offsets: dict[str, tuple[float, float]] | None = None,
+    *,
+    workdir: Path | None = None,
+    inputs: Any = None,
 ) -> tuple[np.ndarray, np.ndarray | None, Affine, Any]:
-    """Stream ONLY the AOI window from remote Sentinel-2 L2A COGs via GDAL `/vsicurl/`."""
+    """Stream ONLY the AOI window from remote Sentinel-2 L2A COGs via hardened GDAL ``rasterio.Env``."""
     # Use all 10 GeoNeMo Clay bands when present in the STAC item, else 6-band subset
     band_list = SENTINEL2_10BANDS if all(b in band_hrefs for b in SENTINEL2_10BANDS) else SENTINEL2_BANDS
     missing = [b for b in band_list if b not in band_hrefs]
     if missing:
         raise ValueError(f"STAC item missing required Sentinel-2 bands: {missing}")
 
+    def _validate_asset_href(href: str) -> str:
+        raw_href = str(href).strip()
+        reject_vsi_prefix(raw_href)
+        if "://" not in raw_href and Path(raw_href).is_file():
+            return str(validate_local_input_path(raw_href, workdir=workdir, inputs=inputs))
+        validated = validate_outbound_https_url(raw_href)
+        return f"/vsicurl/{validated}"
+
     # Validate every remote COG asset URL against the outbound allowlist before GDAL opens it
-    for bname in band_list:
-        href = band_hrefs[bname]
-        if not Path(href).is_file():
-            validate_outbound_https_url(href)
-    if "scl" in band_hrefs and not Path(band_hrefs["scl"]).is_file():
-        validate_outbound_https_url(band_hrefs["scl"])
+    resolved_hrefs: dict[str, str] = {bname: _validate_asset_href(band_hrefs[bname]) for bname in band_list}
+    scl_href = _validate_asset_href(band_hrefs["scl"]) if "scl" in band_hrefs else None
 
-    # Anchor grid on 10m NIR (B08) band
-    with rasterio.open(band_hrefs["nir"]) as ref:
-        crs = ref.crs
-        minx, miny, maxx, maxy = transform_bounds("EPSG:4326", crs, *aoi_geom_wgs84.bounds)
-        win = from_bounds(minx, miny, maxx, maxy, transform=ref.transform).round_offsets().round_lengths()
-        # Clamp to raster dimensions
-        win = win.intersection(rasterio.windows.Window(0, 0, ref.width, ref.height))
-        out_h = max(1, int(win.height))
-        out_w = max(1, int(win.width))
-        out_transform = ref.window_transform(win)
+    with hardened_gdal_env():
+        # Anchor grid on 10m NIR (B08) band
+        with rasterio.open(resolved_hrefs["nir"]) as ref:
+            crs = ref.crs
+            minx, miny, maxx, maxy = transform_bounds("EPSG:4326", crs, *aoi_geom_wgs84.bounds)
+            win = from_bounds(minx, miny, maxx, maxy, transform=ref.transform).round_offsets().round_lengths()
+            # Clamp to raster dimensions
+            win = win.intersection(rasterio.windows.Window(0, 0, ref.width, ref.height))
+            out_h = max(1, int(win.height))
+            out_w = max(1, int(win.width))
+            out_transform = ref.window_transform(win)
 
-    stack = np.zeros((len(band_list), out_h, out_w), dtype=np.float32)
-    for idx, bname in enumerate(band_list):
-        with rasterio.open(band_hrefs[bname]) as src:
-            dst = np.zeros((out_h, out_w), dtype=np.float32)
-            reproject(
-                source=rasterio.band(src, 1),
-                destination=dst,
-                src_transform=src.transform,
-                src_crs=src.crs,
-                dst_transform=out_transform,
-                dst_crs=crs,
-                resampling=Resampling.bilinear,
-            )
-            if scale_offsets and bname in scale_offsets:
-                scale, offset = scale_offsets[bname]
-                dst = np.where(dst > 0, np.clip(dst * scale + offset, 0.0, 1.5), 0.0)
-            elif float(np.nanmax(dst)) > 2.0:
-                dst = np.clip(dst / 10000.0, 0.0, 1.5)
-            stack[idx] = dst
+        stack = np.zeros((len(band_list), out_h, out_w), dtype=np.float32)
+        for idx, bname in enumerate(band_list):
+            with rasterio.open(resolved_hrefs[bname]) as src:
+                dst = np.zeros((out_h, out_w), dtype=np.float32)
+                reproject(
+                    source=rasterio.band(src, 1),
+                    destination=dst,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=out_transform,
+                    dst_crs=crs,
+                    resampling=Resampling.bilinear,
+                )
+                if scale_offsets and bname in scale_offsets:
+                    scale, offset = scale_offsets[bname]
+                    dst = np.where(dst > 0, np.clip(dst * scale + offset, 0.0, 1.5), 0.0)
+                elif float(np.nanmax(dst)) > 2.0:
+                    dst = np.clip(dst / 10000.0, 0.0, 1.5)
+                stack[idx] = dst
 
-    scl_arr: np.ndarray | None = None
-    if "scl" in band_hrefs:
-        with rasterio.open(band_hrefs["scl"]) as src:
-            dst_scl = np.zeros((out_h, out_w), dtype=np.uint8)
-            reproject(
-                source=rasterio.band(src, 1),
-                destination=dst_scl,
-                src_transform=src.transform,
-                src_crs=src.crs,
-                dst_transform=out_transform,
-                dst_crs=crs,
-                resampling=Resampling.nearest,
-            )
-            scl_arr = dst_scl
+        scl_arr: np.ndarray | None = None
+        if scl_href is not None:
+            with rasterio.open(scl_href) as src:
+                dst_scl = np.zeros((out_h, out_w), dtype=np.uint8)
+                reproject(
+                    source=rasterio.band(src, 1),
+                    destination=dst_scl,
+                    src_transform=src.transform,
+                    src_crs=src.crs,
+                    dst_transform=out_transform,
+                    dst_crs=crs,
+                    resampling=Resampling.nearest,
+                )
+                scl_arr = dst_scl
 
     return stack, scl_arr, out_transform, crs
 
 
 def _load_vector_layer(
-    context: GpContext,
+    context: GpContextProtocol,
     *,
     layer_param: str,
     path_param: str,
@@ -201,9 +229,13 @@ def _load_vector_layer(
 ) -> gpd.GeoDataFrame | None:
     """Load a vector layer via HonuaClient (RLS-enforced) or local GeoParquet/GeoJSON path."""
     path_val = context.params.get(path_param)
-    if path_val and Path(str(path_val)).is_file():
-        gdf = _read_vector_file(Path(str(path_val)))
-        return _clip_wgs84(gdf, aoi_wgs84)
+    if path_val:
+        validated_path = validate_local_input_path(
+            str(path_val), workdir=context.workdir, inputs=context.inputs
+        )
+        if validated_path.is_file():
+            gdf = _read_vector_file(validated_path)
+            return _clip_wgs84(gdf, aoi_wgs84)
 
     if input_key in context.inputs and context.inputs[input_key].is_file():
         gdf = _read_vector_file(context.inputs[input_key])
@@ -252,7 +284,7 @@ def _zonal_stats(
 
 
 def _write_preview_cog(path: Path, fused: np.ndarray, transform: Affine, crs: Any) -> None:
-    """Write a compact 8-bit LZW Cloud Optimized GeoTIFF preview for MapLibre/ArcGIS Pro."""
+    """Write a compact 8-bit LZW Cloud Optimized GeoTIFF preview for web and desktop GIS clients."""
     scaled = np.clip(np.round(fused * 255.0), 0, 255).astype(np.uint8)
     profile = {
         "driver": "GTiff",
@@ -268,7 +300,7 @@ def _write_preview_cog(path: Path, fused: np.ndarray, transform: Affine, crs: An
         "blockysize": 256,
         "nodata": 0,
     }
-    with rasterio.open(path, "w", **profile) as dst:
+    with hardened_gdal_env(), rasterio.open(path, "w", **profile) as dst:
         dst.write(scaled, 1)
 
 
@@ -277,19 +309,20 @@ def execute(context: GpContextProtocol) -> GpResult:
     params = context.params
     confidence_threshold = float(params.get("confidence_threshold", 0.70))
     moderate_threshold = max(0.35, confidence_threshold - 0.20)
-    tile_px = int(params.get("tile_px", 512))
-    halo_px = int(params.get("halo_px", 64))
+    tile_px = max(MIN_TILE_PX, min(MAX_TILE_PX, int(params.get("tile_px", 512))))
+    halo_px = max(MIN_HALO_PX, min(MAX_HALO_PX, int(params.get("halo_px", 64))))
 
     context.log.info(f"Starting {PROCESS_ID} (threshold={confidence_threshold:.2f})")
     context.progress.report(5.0, "Initializing model weights & provenance")
     context.cancellation.raise_if_cancelled()
 
+    expected_sha256 = os.environ.get("HONUA_MODEL_WEIGHTS_SHA256") or DEFAULT_CLAY_WEIGHTS_SHA256
     staged_weights = context.inputs.get("model_weights")
     if staged_weights is not None and Path(staged_weights).is_file():
-        weights_path = Path(staged_weights)
-        weights_sha256 = sha256_file(weights_path)
+        weights_path: Path | None = Path(staged_weights)
+        weights_sha256 = verify_checkpoint_sha256(weights_path, expected_sha256)
     else:
-        weights_path, weights_sha256 = resolve_model_weights()
+        weights_path, weights_sha256 = resolve_model_weights(expected_sha256=expected_sha256)
     model = ClayBurnChangeModel(weights_path=weights_path, weights_sha256=weights_sha256)
     rt = model.runtime_info()
 
@@ -315,8 +348,14 @@ def execute(context: GpContextProtocol) -> GpResult:
     aoi_geom = _load_aoi_geometry(params["aoi_geojson"]) if "aoi_geojson" in params else None
 
     if pre_raster_param and post_raster_param:
-        pre_stack, pre_scl, transform, crs = _read_multiband_local_raster(Path(str(pre_raster_param)))
-        post_stack, post_scl, _, _ = _read_multiband_local_raster(Path(str(post_raster_param)))
+        pre_path = validate_local_input_path(
+            str(pre_raster_param), workdir=context.workdir, inputs=context.inputs
+        )
+        post_path = validate_local_input_path(
+            str(post_raster_param), workdir=context.workdir, inputs=context.inputs
+        )
+        pre_stack, pre_scl, transform, crs = _read_multiband_local_raster(pre_path)
+        post_stack, post_scl, _, _ = _read_multiband_local_raster(post_path)
         if aoi_geom is None:
             h, w = pre_stack.shape[1], pre_stack.shape[2]
             b = rasterio.transform.array_bounds(h, w, transform)
@@ -333,10 +372,18 @@ def execute(context: GpContextProtocol) -> GpResult:
             return GpResult.failed(
                 "Must supply pre_stac_item_url, post_stac_item_url, and aoi_geojson (or local pre/post rasters)."
             )
-        pre_stac_id, pre_dt, pre_hrefs, pre_so = _fetch_stac_item_assets(str(params["pre_stac_item_url"]))
-        post_stac_id, post_dt, post_hrefs, post_so = _fetch_stac_item_assets(str(params["post_stac_item_url"]))
-        pre_stack, pre_scl, transform, crs = _read_stac_cog_aoi(pre_hrefs, aoi_geom, pre_so)
-        post_stack, post_scl, _, _ = _read_stac_cog_aoi(post_hrefs, aoi_geom, post_so)
+        pre_stac_id, pre_dt, pre_hrefs, pre_so = _fetch_stac_item_assets(
+            str(params["pre_stac_item_url"]), workdir=context.workdir, inputs=context.inputs
+        )
+        post_stac_id, post_dt, post_hrefs, post_so = _fetch_stac_item_assets(
+            str(params["post_stac_item_url"]), workdir=context.workdir, inputs=context.inputs
+        )
+        pre_stack, pre_scl, transform, crs = _read_stac_cog_aoi(
+            pre_hrefs, aoi_geom, pre_so, workdir=context.workdir, inputs=context.inputs
+        )
+        post_stack, post_scl, _, _ = _read_stac_cog_aoi(
+            post_hrefs, aoi_geom, post_so, workdir=context.workdir, inputs=context.inputs
+        )
 
     if pre_stack.shape != post_stack.shape:
         return GpResult.failed(

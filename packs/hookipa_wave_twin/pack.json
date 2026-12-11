@@ -1,0 +1,63 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.coastal.hookipa_wave_twin",
+  "ogcProcessId": "honua.coastal.hookipa_wave_twin",
+  "gpServerTaskName": "HookipaWaveTwin",
+  "skillName": "honua-hookipa-wave-twin",
+  "title": "Hoʻokipa Surf & Coastal-Hazard Phase-Resolving Wave Twin",
+  "category": "coastal.oceanography",
+  "description": "Ingests live NOAA NCEI 1/9 arc-sec CUDEM topobathymetry, Scripps CDIP 187 Pauwela directional wave spectra, PacIOOS Maui SWAN 5-day forecasts, PacIOOS 3 km Hawaiʻi WRF Venturi winds, NOAA CO-OPS Kahului 1615680 tides, and NVIDIA Earth-2 synoptic wind outlooks to run a GPU phase-resolving Boussinesq surf and coastal run-up simulation over Hoʻokipa Beach Park, Maui.",
+  "runtimeProfile": "gpu-nvidia",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.gpu_queue_arn",
+  "entrypoint": "packs.hookipa_wave_twin.tool:execute",
+  "resources": {
+    "gpuCount": 1,
+    "vcpus": 4,
+    "memoryMib": 14336,
+    "shmMib": 8192,
+    "timeoutSeconds": 900
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 50,
+    "maxEstimatedTiles": 64,
+    "tileSizePx": 320,
+    "pixelResolutionM": 5,
+    "maxTimeoutSeconds": 900,
+    "fixedGpuCount": 1,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.5,
+    "fixedStartupOverheadSeconds": 60,
+    "requiredStacItemCount": 0,
+    "maxForecastHours": 120
+  },
+  "allowedOutboundHosts": [
+    "noaa-nos-coastal-lidar-pds.s3.amazonaws.com",
+    "basemap.nationalmap.gov",
+    "geodata.hawaii.gov",
+    "thredds.cdip.ucsd.edu",
+    "pae-paha.pacioos.hawaii.edu",
+    "api.tidesandcurrents.noaa.gov",
+    "nomads.ncep.noaa.gov"
+  ],
+  "parameters": [
+    { "name": "use_live_metocean", "type": "boolean", "default": true, "required": false },
+    { "name": "swell_hs_m", "type": "number", "default": 2.0, "min": 0.2, "max": 8.0, "required": false },
+    { "name": "swell_tp_s", "type": "number", "default": 14.0, "min": 5.0, "max": 24.0, "required": false },
+    { "name": "swell_dp_deg", "type": "number", "default": 325.0, "min": 0.0, "max": 360.0, "required": false },
+    { "name": "tide_mllw_m", "type": "number", "default": 0.35, "min": -0.5, "max": 1.5, "required": false },
+    { "name": "forecast_hours", "type": "integer", "default": 24, "min": 0, "max": 120, "required": false },
+    { "name": "mode", "type": "string", "default": "surf", "required": false }
+  ],
+  "outputs": [
+    { "name": "hookipa_peaks.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "coastal_runup.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "wave_energy_preview.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "wave_frames.bin", "kind": "File", "format": "Binary" },
+    { "name": "wave_frames_meta.json", "kind": "File", "format": "Json" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}

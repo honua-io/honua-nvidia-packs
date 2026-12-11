@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.utility.maui_psps_risk",
+  "ogcProcessId": "honua.utility.maui_psps_risk",
+  "gpServerTaskName": "MauiPspsRisk",
+  "skillName": "honua-maui-psps-risk",
+  "title": "Hawaiian Electric (HECO) Maui PSPS Risk & Surgical Sectionalizing",
+  "category": "utility.wildfire_psps",
+  "description": "Evaluates Hawaiʻi PUC Docket No. 2025-0156 concurrent 3-factor PSPS triggers (pole-elevation wind gusts >= 45 mph, RH < 45%, dry-fuel curing >= 65) across Maui overhead power corridors using Copernicus GLO-30 / NOAA CUDEM terrain, PacIOOS 3 km Hawaiʻi WRF, NVIDIA Earth-2 15-day fire-weather ensembles, Element 84 Sentinel-2 L2A corridor fuel curing, OpenStreetMap grid geometry with demo sectionalizing switches, and live Maui TMK parcels.",
+  "runtimeProfile": "cpu",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.cpu_queue_arn",
+  "entrypoint": "packs.maui_psps_risk.tool:execute",
+  "resources": {
+    "gpuCount": 0,
+    "vcpus": 2,
+    "memoryMib": 4096,
+    "shmMib": 1024,
+    "timeoutSeconds": 900
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 2500,
+    "maxEstimatedTiles": 64,
+    "tileSizePx": 240,
+    "pixelResolutionM": 30,
+    "maxTimeoutSeconds": 900,
+    "fixedGpuCount": 0,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.5,
+    "fixedStartupOverheadSeconds": 60,
+    "requiredStacItemCount": 0,
+    "maxForecastHours": 360
+  },
+  "allowedOutboundHosts": [
+    "copernicus-dem-30m.s3.amazonaws.com",
+    "noaa-nos-coastal-lidar-pds.s3.amazonaws.com",
+    "basemap.nationalmap.gov",
+    "pae-paha.pacioos.hawaii.edu",
+    "earth-search.aws.element84.com",
+    "sentinel-cogs.s3.us-west-2.amazonaws.com",
+    "overpass-api.de",
+    "overpass.kumi.systems",
+    "demo.honua.io",
+    "nomads.ncep.noaa.gov"
+  ],
+  "parameters": [
+    { "name": "scenario", "type": "string", "default": "live_maui_today", "required": false },
+    { "name": "use_live_feeds", "type": "boolean", "default": true, "required": false },
+    { "name": "forecast_hours", "type": "integer", "default": 48, "min": 1, "max": 360, "required": false },
+    { "name": "gust_threshold_mph", "type": "number", "default": 45.0, "min": 20.0, "max": 80.0, "required": false },
+    { "name": "rh_threshold_pct", "type": "number", "default": 45.0, "min": 10.0, "max": 80.0, "required": false },
+    { "name": "fuel_curing_threshold", "type": "number", "default": 65.0, "min": 20.0, "max": 95.0, "required": false },
+    { "name": "sectionalizing_mode", "type": "string", "default": "surgical", "required": false },
+    { "name": "open_switch_ids", "type": "array", "default": [], "required": false }
+  ],
+  "outputs": [
+    { "name": "psps_spans.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "psps_impacted_parcels.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "psps_gust_preview.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "sectionalizing_options.json", "kind": "Report", "format": "Json" },
+    { "name": "puc_compliance_receipt.json", "kind": "Report", "format": "Json" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}

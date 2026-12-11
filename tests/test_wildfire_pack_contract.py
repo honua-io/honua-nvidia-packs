@@ -175,3 +175,55 @@ def test_wildfire_pack_end_to_end_offline(tmp_path: Path) -> None:
     prov = json.loads((workdir / "provenance.json").read_text(encoding="utf-8"))
     assert prov["schemaVersion"] == "honua.gp.provenance.v1"
     assert len(prov["artifacts"]["burn_scars.parquet"]["sha256"]) == 64
+
+    # Verify tile_px and halo_px clamping took effect (48 -> 256, 12 stays 12)
+    infer_step = next(s for s in trace["steps"] if s["stepId"] == "clay_dnbr_inference")
+    assert infer_step["details"]["tile_px"] == 256
+    assert infer_step["details"]["halo_px"] == 12
+
+
+def test_wildfire_pack_clamps_extreme_tile_and_halo_and_enforces_strict_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import pytest
+
+    from packs.common.netguard import LocalPathRejectedError
+
+    h, w = 32, 32
+    transform = from_origin(741000.0, 2311000.0, 10.0, 10.0)
+    bands = np.full((6, h, w), 0.2, dtype=np.float32)
+    scl = np.full((h, w), 4, dtype=np.uint8)
+    pre_tif = tmp_path / "pre.tif"
+    post_tif = tmp_path / "post.tif"
+    _write_synthetic_s2_scene(pre_tif, bands, scl, transform)
+    _write_synthetic_s2_scene(post_tif, bands, scl, transform)
+
+    # Extreme tile_px=16 (compute amplification) and halo_px=999 must be clamped to [256, 2048] / [0, 128]
+    workdir = tmp_path / "out_clamp"
+    ctx = create_local_context(
+        params={
+            "pre_raster_path": str(pre_tif),
+            "post_raster_path": str(post_tif),
+            "tile_px": 16,
+            "halo_px": 999,
+        },
+        workdir=workdir,
+    )
+    res = execute(ctx)
+    assert res.ok, res.message
+    trace = json.loads((workdir / "trace.json").read_text(encoding="utf-8"))
+    infer_step = next(s for s in trace["steps"] if s["stepId"] == "clay_dnbr_inference")
+    assert infer_step["details"]["tile_px"] == 256
+    assert infer_step["details"]["halo_px"] == 128
+
+    # Strict mode rejects local paths outside workdir / context.inputs
+    monkeypatch.setenv("HONUA_PACK_STRICT_INPUTS", "1")
+    ctx_strict = create_local_context(
+        params={
+            "pre_raster_path": str(pre_tif),
+            "post_raster_path": str(post_tif),
+        },
+        workdir=tmp_path / "out_strict",
+    )
+    with pytest.raises(LocalPathRejectedError):
+        execute(ctx_strict)

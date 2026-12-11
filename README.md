@@ -8,7 +8,8 @@ Open-source (**Apache-2.0**) NVIDIA `GeoNeMo` GPU Geoprocessing Job Packs for **
 - **`packs/wildfire_burn_impact/`** — Declarative `pack.json` + `execute(context: GpContext) -> GpResult` tool fusing NVIDIA GeoNeMo Clay foundation-model embeddings with Sentinel-2 spectral dNBR (`0.65 Clay + 0.35 dNBR`), spatial joins against **Maui County TMK Parcels** (`sliver_edge_flag` `<10%` / `<5m`) and building footprints, and **3-layer drill-down provenance** (`trace.json` + `provenance.json` + feature-level lineage columns).
 - **`poc/lahaina_2023/`** — Verified AWS Open Data Earth Search STAC (`S2A_4QGJ_20230803_0_L2A` vs `S2A_4QGJ_20230813_0_L2A`, `us-west-2`), real Maui TMK parcel seeder, local runner, and USGS/MTBS IoU scorecard evaluator.
 - **`poc/viewer/`** — `@honua/sdk-js` + MapLibre **Impact Intelligence Dashboard** using `<honua-swipe-control>`, `@honua/sdk-js/exploration`, cross-filtered totals/charts, and the Click-to-Identify Provenance Inspector.
-- **`poc/aws_batch/`** — Ready-to-run AWS Batch Managed GPU bootstrap & job submission scripts for `g6.xlarge` Spot (`us-west-2`, account `585192672263`).
+- **`packs/gpu_raster_ops/`** — Tiled PyTorch CUDA/CPU raster and terrain geoprocessing pack (`surface.hillshade`, `surface.viewshed`, `raster.zonal-statistics`) with strict NoData propagation, single-pass COG compression, and 3-layer provenance.
+- **`poc/aws_batch/`** — Ready-to-run AWS Batch Managed GPU bootstrap & job submission scripts for Spot GPU queues (`us-west-2`; configure via `AWS_ACCOUNT_ID`).
 
 ## Quickstart (Offline Unit Tests)
 
