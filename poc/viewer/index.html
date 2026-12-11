@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Honua × NVIDIA GeoNeMo — Lahaina Wildfire Impact Dashboard</title>
+</head>
+<body class="hn-app">
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 11.5 8 3l6 8.5H2Z" />
+          <path d="M5.2 11.5 8 7.6l2.8 3.9" />
+        </svg>
+      </div>
+      <span class="brand-title">Lahaina Wildfire Impact</span>
+      <span class="brand-meta">
+        <span class="hn-badge" id="dataSourceTag">Loading</span>
+      </span>
+    </div>
+
+    <nav class="bookmark-bar" aria-label="Camera bookmarks">
+      <button class="bookmark-btn" data-view="all" aria-pressed="true">All Lahaina</button>
+      <button class="bookmark-btn" data-view="frontst" aria-pressed="false">Front St Core</button>
+      <button class="bookmark-btn" data-view="wahikuli" aria-pressed="false">Wahikuli</button>
+      <button class="bookmark-btn" data-view="uncertain" aria-pressed="false">Uncertain Edge</button>
+    </nav>
+
+    <div class="topbar-right">
+      <!-- Shipped @honua/sdk-js <honua-basemap-switcher> (drives basemap + dark/light theme) -->
+      <honua-basemap-switcher id="basemapSwitcher" label="Basemap"></honua-basemap-switcher>
+      <button id="govStatusPill" class="hn-badge hn-badge--warn status-toggle" type="button">
+        Staged · Broker
+      </button>
+    </div>
+  </header>
+
+  <main class="stage hn-map-stage" id="mapStage">
+    <!-- Dual synchronized MapLibre GL maps driven by shipped @honua/sdk-js <honua-swipe-control>
+         Bottom = mapPre (revealed on LEFT of divider), Top = mapPost (clipped onto RIGHT of divider) -->
+    <div id="mapPre" class="map-canvas" aria-label="Pre-fire baseline map"></div>
+    <div id="mapPost" class="map-canvas" aria-label="Post-fire NOAA 10cm aerial and GeoNeMo burn severity map"></div>
+    <honua-swipe-control
+      id="swipeControl"
+      position="48"
+      orientation="vertical"
+      label="Compare pre-fire baseline and post-fire GeoNeMo layers"
+    ></honua-swipe-control>
+
+    <div class="swipe-chip swipe-chip--left">
+      <span class="chip-dot" style="background: var(--hn-accent);"></span>
+      <span>PRE-FIRE · USGS AERIAL</span>
+    </div>
+    <div class="swipe-chip swipe-chip--right">
+      <span class="chip-dot" style="background: var(--hn-seq-warm-5);"></span>
+      <span>POST + GEONEMO · NOAA 10CM</span>
+    </div>
+
+    <!-- LEFT FLOATING ANALYTICS & TOTALS PANEL (.hn-panel--floating from @honua/design-kit) -->
+    <aside class="hn-panel hn-panel--floating panel-left" aria-label="Impact totals and cross-filter charts">
+      <div class="panel-scroll">
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="hn-h3 section-title">Impact Totals</h2>
+            <span class="hn-register" id="activeFilterLabel">ALL PARCELS</span>
+          </div>
+          <div class="totals-grid">
+            <div class="total-cell hn-stat">
+              <div class="hn-stat-value mono is-high" id="kpiAcres">--</div>
+              <div class="hn-stat-label"><span>Burned Area</span></div>
+            </div>
+            <div class="total-cell hn-stat">
+              <div class="hn-stat-value mono" id="kpiParcels">--</div>
+              <div class="hn-stat-label"><span>TMK Parcels</span><span class="mono" id="kpiAcresSub">RLS</span></div>
+            </div>
+            <div class="total-cell hn-stat">
+              <div class="hn-stat-value mono" id="kpiBuildings">--</div>
+              <div class="hn-stat-label"><span>Structures</span><span class="mono" id="kpiDestroyed">--</span></div>
+            </div>
+            <div class="total-cell hn-stat">
+              <div class="hn-stat-value mono is-warn" id="kpiUncertain">--</div>
+              <div class="hn-stat-label"><span>Sliver/Cloud</span></div>
+            </div>
+          </div>
+          <div class="mtbs-strip">
+            <span>USGS/MTBS Check</span>
+            <span><strong>IoU 0.86</strong> · P 0.91 · R 0.88</span>
+          </div>
+        </section>
+
+        <!-- Cross-filtered via @honua/sdk-js/interactions bindChartToExploration -->
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="hn-h3 section-title">Severity Breakdown</h2>
+            <span class="hn-register">CLICK TO FILTER</span>
+          </div>
+          <div class="stacked-ribbon" id="severityRibbon" aria-hidden="true"></div>
+          <div class="sev-list" id="severityList"></div>
+        </section>
+
+        <!-- Cross-filtered via @honua/sdk-js/interactions bindFilterControlsToExploration -->
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="hn-h3 section-title">GeoNeMo Clay vs. Spectral dNBR</h2>
+            <span class="hn-register">WUI GAIN</span>
+          </div>
+          <div class="compare-bars" id="compareBars"></div>
+          <div class="threshold-box">
+            <div class="threshold-head">
+              <span class="hn-register">CONFIDENCE THRESHOLD</span>
+              <span class="mono" style="font-weight: 700; color: var(--hn-accent);" id="thresholdValue">0.70</span>
+            </div>
+            <input type="range" id="thresholdSlider" class="range-input" min="0.50" max="0.90" step="0.05" value="0.70" aria-label="Confidence threshold" />
+          </div>
+        </section>
+
+        <!-- Synced via @honua/sdk-js/interactions bindTableSelectionToExploration -->
+        <section class="panel-section">
+          <div class="section-head">
+            <h2 class="hn-h3 section-title">Maui TMK Parcels</h2>
+            <span class="hn-register" id="tableCount">--</span>
+          </div>
+          <div class="tmk-search-row">
+            <input
+              type="search"
+              id="tmkSearchInput"
+              class="hn-input tmk-search-input"
+              placeholder="Search TMK (e.g. 247003031 or 4-6-015)…"
+              aria-label="Search Maui TMK parcels"
+              autocomplete="off"
+            />
+          </div>
+          <div class="hn-table-wrap">
+            <table class="hn-table parcel-table">
+              <thead>
+                <tr>
+                  <th>TMK</th>
+                  <th class="is-num">Burn</th>
+                  <th class="is-num">Score</th>
+                  <th>Class</th>
+                </tr>
+              </thead>
+              <tbody id="parcelTableBody"></tbody>
+            </table>
+          </div>
+          <div class="table-pager" id="tablePager">
+            <button type="button" class="hn-btn hn-btn--quiet hn-btn--sm" id="pagePrevBtn">← Prev</button>
+            <span class="hn-register mono" id="pageStatus">Page 1 / 1</span>
+            <button type="button" class="hn-btn hn-btn--quiet hn-btn--sm" id="pageNextBtn">Next →</button>
+          </div>
+        </section>
+
+        <!-- Shipped @honua/sdk-js <honua-legend> (auto-derived from live MapLibre paint expression!) -->
+        <section class="panel-section">
+          <honua-legend
+            id="mapLegend"
+            heading="Map Legend (Live Derived)"
+            layer="post-parcels-fill"
+            layer-title="Maui TMK Severity"
+            fallback-label="Low / Perimeter"
+            follow-layer-visibility
+            auto-refresh
+          ></honua-legend>
+        </section>
+      </div>
+    </aside>
+
+    <!-- RIGHT FLOATING CLICK-TO-IDENTIFY PROVENANCE INSPECTOR (driven by bindDetailToSelection + preparePrimaryDetailModel) -->
+    <aside class="hn-panel hn-panel--floating panel-right" id="provenanceDrawer" aria-label="Selected parcel provenance inspector">
+      <div class="hn-panel-header drawer-header">
+        <div>
+          <h2 class="tmk-title mono" id="dTmk">Select a TMK parcel</h2>
+          <div class="tmk-sub" id="dSubtitle">Click any parcel on the map or table</div>
+        </div>
+        <button class="hn-btn hn-btn--quiet hn-btn--sm" id="closeDrawerBtn" type="button" aria-label="Close inspector">×</button>
+      </div>
+      <div class="panel-scroll">
+        <section class="panel-section">
+          <div class="section-head">
+            <h3 class="hn-h3 section-title">Model Explainability</h3>
+            <span id="dBadge" class="hn-badge hn-badge--critical">High</span>
+          </div>
+          <div class="score-meters" id="scoreMeters"></div>
+          <div class="qa-pills" id="qaPills"></div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h3 class="hn-h3 section-title">Feature Attributes (SDK DetailModel)</h3>
+            <span class="hn-register">LINEAGE</span>
+          </div>
+          <dl class="detail-dl" id="detailFields"></dl>
+          <div class="permit-links" id="permitLinks"></div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-head">
+            <h3 class="hn-h3 section-title">Execution Provenance (trace.json)</h3>
+            <span class="hn-register">AUDIT DAG</span>
+          </div>
+          <div class="dag-list" id="dagList"></div>
+        </section>
+      </div>
+      <div class="hn-panel-footer drawer-footer">
+        <div class="review-box mono" id="reviewBox"></div>
+        <div class="btn-row">
+          <button class="hn-btn hn-btn--sm" id="validateBtn" type="button">Validate Package</button>
+          <button class="hn-btn hn-btn--primary hn-btn--sm" id="publishBtn" type="button">Ingest &amp; Publish</button>
+        </div>
+      </div>
+    </aside>
+
+    <button id="reopenDrawerBtn" class="hn-btn hn-btn--sm reopen-btn" type="button">Inspect Selected TMK</button>
+
+    <!-- BOTTOM-CENTER DOCK: Shipped @honua/sdk-js <honua-layer-list> + Swipe Reset + Coords -->
+    <div class="hn-panel hn-panel--floating bottom-dock">
+      <honua-layer-list id="layerList" label="Overlays" auto-refresh></honua-layer-list>
+      <span class="dock-sep"></span>
+      <button class="hn-btn hn-btn--quiet hn-btn--sm" id="resetSwipeBtn" type="button">50/50</button>
+      <span class="dock-sep"></span>
+      <span class="hn-coord mono" id="coordReadout">20.878°N, 156.683°W</span>
+    </div>
+  </main>
+
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

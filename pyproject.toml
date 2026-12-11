@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "honua-nvidia-packs"
+version = "0.1.0"
+description = "Open-source NVIDIA GeoNeMo GPU Geoprocessing Job Packs for Honua Server (AWS Batch Managed GPU)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+  "rasterio>=1.4",
+  "geopandas>=1.0",
+  "shapely>=2.0",
+  "pyproj>=3.6",
+  "pyarrow>=16.0",
+]
+
+[project.optional-dependencies]
+stac = [
+  "pystac-client>=0.8",
+  "requests>=2.32",
+]
+dev = [
+  "pytest>=8.3",
+]
+
+[project.scripts]
+honua-nvidia-runner = "packs.common.contract:cli_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["packs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

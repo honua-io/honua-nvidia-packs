@@ -1,0 +1,58 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "nvidia.geonemo.wildfire_burn_impact",
+  "ogcProcessId": "nvidia.geonemo.wildfire_burn_impact",
+  "gpServerTaskName": "WildfireBurnImpact",
+  "skillName": "honua-wildfire-burn-impact",
+  "title": "Wildfire Burn Scar, TMK Parcel & Structure Impact (NVIDIA GeoNeMo)",
+  "category": "imagery.geoai",
+  "description": "Fuses NVIDIA GeoNeMo Clay foundation-model embeddings with spectral dNBR over pre/post Sentinel-2 L2A COGs to map burn severity polygons, join Maui TMK parcels and building footprints with sliver/cloud uncertainty flags, and emit durable 3-layer drill-down provenance.",
+  "runtimeProfile": "gpu-nvidia",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.gpu_queue_arn",
+  "entrypoint": "packs.wildfire_burn_impact.tool:execute",
+  "resources": {
+    "gpuCount": 1,
+    "vcpus": 4,
+    "memoryMib": 14336,
+    "shmMib": 8192,
+    "timeoutSeconds": 1800
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 500,
+    "maxEstimatedTiles": 256,
+    "tileSizePx": 512,
+    "pixelResolutionM": 10,
+    "maxTimeoutSeconds": 1800,
+    "fixedGpuCount": 1,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.35,
+    "fixedStartupOverheadSeconds": 180,
+    "requiredStacItemCount": 2
+  },
+  "weights": {
+    "strategy": "broker-fetch",
+    "localDir": "/work/models",
+    "modelId": "clay-v1.5-sentinel2",
+    "artifactId": "clay-v1.5.ckpt",
+    "sha256": "sha256:21432069250b9b3fc6312d429805be1b5a044b6d8a6427182d394b0030b8cc93"
+  },
+  "parameters": [
+    { "name": "pre_stac_item_url", "type": "string", "required": true },
+    { "name": "post_stac_item_url", "type": "string", "required": true },
+    { "name": "aoi_geojson", "type": "geometry", "required": true },
+    { "name": "target_parcels_layer", "type": "layer_ref", "required": false },
+    { "name": "target_buildings_layer", "type": "layer_ref", "required": false },
+    { "name": "confidence_threshold", "type": "number", "default": 0.70, "min": 0.50, "max": 0.95 }
+  ],
+  "outputs": [
+    { "name": "burn_scars.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "impacted_parcels.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "impacted_buildings.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "burn_severity_preview.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}
