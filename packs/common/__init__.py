@@ -13,12 +13,16 @@ from .clay_multisensor import (
     resolve_sensor_profile,
 )
 from .cog_cache import (
+    HARDENED_GDAL_ENV_DEFAULTS,
     CogCache,
     CogCacheBudgetExceededError,
     CogCacheEntry,
     CogCacheStats,
     canonical_cog_cache_key,
     clear_stage_cache,
+    filter_tiles_intersecting_points,
+    hardened_gdal_env,
+    safe_window_read,
 )
 from .contract import (
     CancellationToken,
@@ -33,8 +37,39 @@ from .contract import (
     StageCheckpointProtocol,
     create_local_context,
 )
+from .copc_hag import (
+    CopcTemporalLeakageError,
+    assert_copc_gps_time_before_cutoff,
+    gps_time_to_utc,
+    grid_copc_points_to_hag,
+    stream_copc_hag_tiles,
+    utc_to_gps_time,
+)
 from .fast_io import load_npz_fast, save_npz_fast, write_cog_fast
+from .governance_gate import (
+    COMMERCIAL_SAFE_LICENSES,
+    DatasetGovernanceGate,
+    GovernanceViolationError,
+)
+from .netcdf_grid import (
+    HRRR_LCC_PROJ4,
+    NetCDFGridAlignmentError,
+    lcc_cone_constant,
+    open_netcdf_aligned,
+    rotate_grid_winds_to_earth,
+    validate_lat_lon_monotonicity,
+)
 from .provenance import ProvenanceBuilder
+from .terrain_wind_mos import (
+    MODEL_WIND_HEIGHT_M,
+    RAWS_ANEMOMETER_HEIGHT_M,
+    SafeFoldPCA,
+    StationTerrainProfile,
+    apply_loglaw_wind_correction,
+    canopy_roughness_and_loglaw_factor,
+    compute_winstral_sx,
+    extract_station_terrain_profile,
+)
 from .tiling import TileWindow, iter_cog_windows, stitch_tile_mosaic
 from .weather_stream import (
     CachedSpatialRegridder,
@@ -46,6 +81,11 @@ from .weather_stream import (
 
 __all__ = [
     "CLAY_SENSOR_PROFILES",
+    "COMMERCIAL_SAFE_LICENSES",
+    "HARDENED_GDAL_ENV_DEFAULTS",
+    "HRRR_LCC_PROJ4",
+    "MODEL_WIND_HEIGHT_M",
+    "RAWS_ANEMOMETER_HEIGHT_M",
     "CachedSpatialRegridder",
     "CancellationToken",
     "CheckpointRecord",
@@ -57,31 +97,53 @@ __all__ = [
     "CogCacheBudgetExceededError",
     "CogCacheEntry",
     "CogCacheStats",
+    "CopcTemporalLeakageError",
+    "DatasetGovernanceGate",
     "DualRingEmbedding",
     "DualRingPoolingConfig",
+    "GovernanceViolationError",
     "GpContext",
     "GpResult",
     "GpStatus",
     "JobCancelled",
     "LocalStageCheckpointer",
+    "NetCDFGridAlignmentError",
     "OutputSink",
     "OutputSizeExceeded",
     "ProvenanceBuilder",
+    "SafeFoldPCA",
     "SensorKind",
     "SensorProfile",
     "StageCheckpointProtocol",
+    "StationTerrainProfile",
     "TileWindow",
     "TimeChunk",
+    "apply_loglaw_wind_correction",
+    "assert_copc_gps_time_before_cutoff",
     "canonical_cog_cache_key",
+    "canopy_roughness_and_loglaw_factor",
     "clear_stage_cache",
+    "compute_winstral_sx",
     "create_local_context",
+    "extract_station_terrain_profile",
+    "filter_tiles_intersecting_points",
+    "gps_time_to_utc",
+    "grid_copc_points_to_hag",
+    "hardened_gdal_env",
     "iter_cog_windows",
     "iter_time_chunks",
+    "lcc_cone_constant",
     "load_npz_fast",
+    "open_netcdf_aligned",
     "pool_dual_ring_tokens",
     "resolve_sensor_profile",
+    "rotate_grid_winds_to_earth",
+    "safe_window_read",
     "save_npz_fast",
     "stitch_tile_mosaic",
+    "stream_copc_hag_tiles",
     "stream_regrid_time_chunks",
+    "utc_to_gps_time",
+    "validate_lat_lon_monotonicity",
     "write_cog_fast",
 ]

@@ -681,3 +681,140 @@ def clear_stage_cache(
             report[var] = _clear_directory_contents(target)
 
     return report
+
+
+# ---------------------------------------------------------------------------
+# RS-20: Hardened GDAL Env, Safe Window Reads, and Zero-Feature Tile Filtering
+# ---------------------------------------------------------------------------
+HARDENED_GDAL_ENV_DEFAULTS: dict[str, str] = {
+    "GDAL_HTTP_TIMEOUT": "45",
+    "GDAL_HTTP_MAX_RETRY": "3",
+    "GDAL_HTTP_RETRY_DELAY": "2",
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    "GDAL_NETCDF_BOTTOMUP": "NO",
+}
+
+
+def hardened_gdal_env(**overrides: Any) -> Any:
+    """Return a hardened ``rasterio.Env`` context manager for remote COGs and NetCDFs (RS-20).
+
+    Applies ``HARDENED_GDAL_ENV_DEFAULTS`` (bounded HTTP timeouts/retries, no
+    remote directory scans on open, and ``GDAL_NETCDF_BOTTOMUP="NO"``) with
+    optional caller overrides.
+    """
+    import rasterio
+
+    opts: dict[str, Any] = dict(HARDENED_GDAL_ENV_DEFAULTS)
+    opts.update(overrides)
+    return rasterio.Env(**opts)
+
+
+def safe_window_read(
+    dataset: Any,
+    window_or_bounds: Any,
+    *,
+    bands: int | list[int] | tuple[int, ...] | None = None,
+    bounds_crs: Any | None = None,
+) -> tuple[Any, Any, Any] | None:
+    """Read a raster window clipped via ``win.intersection`` to prevent negative ``col_off`` hangs (RS-20).
+
+    Accepts either a ``rasterio.windows.Window`` or a 4-tuple ``(minx, miny, maxx, maxy)``
+    (optionally reprojected from ``bounds_crs`` to ``dataset.crs``). Clamps the window to
+    ``Window(0, 0, dataset.width, dataset.height)`` via ``win.intersection`` so boundless
+    negative-offset reads never stall GDAL on remote COGs. Returns
+    ``(array, window_transform, clipped_window)`` or ``None`` if disjoint.
+    """
+    from rasterio.errors import WindowError
+    from rasterio.warp import transform_bounds
+    from rasterio.windows import Window, from_bounds
+
+    if isinstance(window_or_bounds, Window):
+        win = window_or_bounds.round_offsets().round_lengths()
+    else:
+        minx, miny, maxx, maxy = (float(v) for v in window_or_bounds)
+        if bounds_crs is not None and dataset.crs is not None and str(bounds_crs) != str(dataset.crs):
+            minx, miny, maxx, maxy = transform_bounds(bounds_crs, dataset.crs, minx, miny, maxx, maxy)
+        win = from_bounds(minx, miny, maxx, maxy, dataset.transform).round_offsets().round_lengths()
+
+    full = Window(0, 0, dataset.width, dataset.height)
+    try:
+        clipped = win.intersection(full)
+    except WindowError:
+        return None
+
+    if clipped.width <= 0 or clipped.height <= 0:
+        return None
+
+    if bands is None:
+        arr = dataset.read(window=clipped, boundless=False)
+    else:
+        arr = dataset.read(bands, window=clipped, boundless=False)
+    return arr, dataset.window_transform(clipped), clipped
+
+
+def _extract_tile_bounds(tile: Any, tile_bounds_fn: Callable[[Any], tuple[float, float, float, float]] | None) -> tuple[float, float, float, float]:
+    if tile_bounds_fn is not None:
+        b = tile_bounds_fn(tile)
+        return float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    if isinstance(tile, Mapping):
+        for key in ("bbox", "bounds"):
+            if key in tile and tile[key] is not None:
+                b = tile[key]
+                return float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        if "geometry" in tile and tile["geometry"] is not None:
+            geom = tile["geometry"]
+            if hasattr(geom, "bounds"):
+                b = geom.bounds
+                return float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    if hasattr(tile, "bounds"):
+        b = tile.bounds
+        return float(b[0]), float(b[1]), float(b[2]), float(b[3])
+    if isinstance(tile, (tuple, list)) and len(tile) == 4:
+        return float(tile[0]), float(tile[1]), float(tile[2]), float(tile[3])
+    raise ValueError(f"Cannot extract (minx, miny, maxx, maxy) bounds from tile: {tile!r}")
+
+
+def filter_tiles_intersecting_points(
+    tiles: Iterable[Any],
+    points_xy: Any,
+    *,
+    pad_m: float = 0.0,
+    tile_bounds_fn: Callable[[Any], tuple[float, float, float, float]] | None = None,
+) -> list[Any]:
+    """Drop zero-feature edge tiles whose padded bounding box contains no target points (RS-20).
+
+    Parameters
+    ----------
+    tiles:
+        Sequence of tile dicts (with ``bbox``/``bounds``), shapely geometries,
+        or ``(minx, miny, maxx, maxy)`` tuples.
+    points_xy:
+        Array-like of shape ``(N, 2)`` containing ``(x, y)`` point coordinates in
+        the same CRS as the tile bounds.
+    pad_m:
+        Optional symmetric buffer added around each tile's bounds before testing
+        point containment (e.g., chip radius in meters or degrees).
+    """
+    import numpy as np
+
+    pts = np.asarray(points_xy, dtype=np.float64)
+    if pts.size == 0:
+        return []
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        raise ValueError(f"points_xy must have shape (N, 2), got {pts.shape}")
+
+    finite = np.isfinite(pts[:, 0]) & np.isfinite(pts[:, 1])
+    pts = pts[finite]
+    if pts.shape[0] == 0:
+        return []
+
+    px = pts[:, 0]
+    py = pts[:, 1]
+    pad = float(pad_m)
+    kept: list[Any] = []
+    for tile in tiles:
+        minx, miny, maxx, maxy = _extract_tile_bounds(tile, tile_bounds_fn)
+        hits = (px >= minx - pad) & (px <= maxx + pad) & (py >= miny - pad) & (py <= maxy + pad)
+        if bool(np.any(hits)):
+            kept.append(tile)
+    return kept
