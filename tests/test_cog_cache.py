@@ -258,3 +258,62 @@ def test_resolve_or_prefetch_local_strict_mode(tmp_path: Path) -> None:
         cache.resolve_or_prefetch(outside, workdir=workdir, strict=True)
     with pytest.raises(OutboundUrlRejectedError):
         cache.resolve_or_prefetch("/vsicurl/https://sentinel-cogs.s3.us-west-2.amazonaws.com/a.tif", workdir=workdir)
+
+
+def test_clear_stage_cache_evicts_stage_dirs_env_caches_and_cog_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from packs.common.cog_cache import clear_stage_cache
+
+    url = "https://sentinel-cogs.s3.us-west-2.amazonaws.com/stage_a.tif"
+    opener = _FakeOpener({url: b"A" * 2048})
+    cog_cache = CogCache(
+        tmp_path / "cog_cache",
+        max_bytes=64 * 1024,
+        allowed_hosts=("sentinel-cogs.s3.us-west-2.amazonaws.com",),
+        resolve_dns=False,
+        opener_factory=lambda: opener,
+    )
+    cog_cache.get(url)
+
+    stage_dir = tmp_path / "stage_a_scratch"
+    stage_dir.mkdir()
+    (stage_dir / "corrdiff.bin").write_bytes(b"B" * 4096)
+
+    hf_dir = tmp_path / "hf_cache"
+    (hf_dir / "hub").mkdir(parents=True)
+    (hf_dir / "hub" / "model.safetensors").write_bytes(b"C" * 1024)
+    monkeypatch.setenv("HF_HOME", str(hf_dir))
+    monkeypatch.delenv("EARTH2STUDIO_CACHE", raising=False)
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    reclaimed = clear_stage_cache([stage_dir], cog_cache=cog_cache, include_env_caches=True)
+    assert reclaimed["cog_cache"] == 2048
+    assert reclaimed[str(stage_dir)] == 4096
+    assert reclaimed["HF_HOME"] == 1024
+    # Root directories remain intact for Stage B writes
+    assert stage_dir.is_dir() and list(stage_dir.iterdir()) == []
+    assert hf_dir.is_dir() and list(hf_dir.iterdir()) == []
+
+    # Protected system directories are refused
+    with pytest.raises(ValueError, match="protected system directory"):
+        clear_stage_cache(["/"])
+
+
+def test_local_context_stage_checkpoint_protocol(tmp_path: Path) -> None:
+    from packs.common.contract import create_local_context
+
+    ctx = create_local_context(params={}, workdir=tmp_path)
+    assert ctx.checkpoint is not None
+    ckpt_file = tmp_path / "features.npz"
+    ckpt_file.write_bytes(b"NPZDATA")
+
+    rec = ctx.checkpoint.save("stage1_gpu", ckpt_file)
+    assert rec.stage_name == "stage1_gpu"
+    assert rec.artifact_name == "ckpt_stage1_gpu_features.npz"
+    assert rec.size_bytes == 7
+    assert len(ctx.checkpoint.saved) == 1
+
+    with pytest.raises(FileNotFoundError):
+        ctx.checkpoint.save("stage2", tmp_path / "missing.npz")

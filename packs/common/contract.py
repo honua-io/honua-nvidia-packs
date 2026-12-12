@@ -53,6 +53,74 @@ class Artifact:
     size_bytes: int
 
 
+@dataclass(frozen=True)
+class CheckpointRecord:
+    """Metadata for an incrementally persisted stage checkpoint (RS-15)."""
+
+    stage_name: str
+    artifact_name: str
+    path: Path
+    size_bytes: int
+    uri: str | None = None
+
+
+class StageCheckpointProtocol(Protocol):
+    """Optional incremental stage checkpointer exposed as ``context.checkpoint``."""
+
+    def save(
+        self,
+        stage_name: str,
+        local_path: str | os.PathLike[str],
+        *,
+        artifact_name: str | None = None,
+    ) -> CheckpointRecord: ...
+
+    @property
+    def saved(self) -> tuple[CheckpointRecord, ...]: ...
+
+
+class LocalStageCheckpointer:
+    """Offline/local stage checkpointer matching the harness ``CheckpointHelper`` surface."""
+
+    def __init__(self, *, on_save: Any = None) -> None:
+        self._on_save = on_save
+        self._saved: list[CheckpointRecord] = []
+
+    def save(
+        self,
+        stage_name: str,
+        local_path: str | os.PathLike[str],
+        *,
+        artifact_name: str | None = None,
+    ) -> CheckpointRecord:
+        cleaned_stage = str(stage_name).strip()
+        if not cleaned_stage or any(ch in cleaned_stage for ch in "/\\: "):
+            raise ValueError(f"Invalid checkpoint stage_name: {stage_name!r}")
+        resolved = Path(local_path)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Checkpoint path does not exist: {resolved}")
+        name = artifact_name or f"ckpt_{cleaned_stage}_{resolved.name}"
+        if any(ch in name for ch in "/\\:") or name in {".", ".."}:
+            raise ValueError(f"Invalid checkpoint artifact_name: {name!r}")
+        size = resolved.stat().st_size
+        uri: str | None = None
+        if callable(self._on_save):
+            uri = self._on_save(cleaned_stage, name, resolved, size)
+        rec = CheckpointRecord(
+            stage_name=cleaned_stage,
+            artifact_name=name,
+            path=resolved,
+            size_bytes=size,
+            uri=uri,
+        )
+        self._saved.append(rec)
+        return rec
+
+    @property
+    def saved(self) -> tuple[CheckpointRecord, ...]:
+        return tuple(self._saved)
+
+
 class OutputSizeExceeded(RuntimeError):
     pass
 
@@ -158,6 +226,7 @@ class GpContextProtocol(Protocol):
     log: Logger
     cancellation: Any
     workdir: Path
+    checkpoint: StageCheckpointProtocol | None
 
 
 @dataclass(frozen=True)
@@ -170,6 +239,7 @@ class GpContext:
     log: Logger
     cancellation: CancellationToken
     workdir: Path = field(default_factory=lambda: Path("/work/out"))
+    checkpoint: StageCheckpointProtocol | None = field(default_factory=LocalStageCheckpointer)
 
 
 def create_local_context(

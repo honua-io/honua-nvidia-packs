@@ -18,23 +18,38 @@ from .cog_cache import (
     CogCacheEntry,
     CogCacheStats,
     canonical_cog_cache_key,
+    clear_stage_cache,
 )
 from .contract import (
     CancellationToken,
+    CheckpointRecord,
     GpContext,
     GpResult,
     GpStatus,
     JobCancelled,
+    LocalStageCheckpointer,
     OutputSink,
     OutputSizeExceeded,
+    StageCheckpointProtocol,
     create_local_context,
 )
+from .fast_io import load_npz_fast, save_npz_fast, write_cog_fast
 from .provenance import ProvenanceBuilder
 from .tiling import TileWindow, iter_cog_windows, stitch_tile_mosaic
+from .weather_stream import (
+    CachedSpatialRegridder,
+    ChunkMemoryBudgetExceededError,
+    TimeChunk,
+    iter_time_chunks,
+    stream_regrid_time_chunks,
+)
 
 __all__ = [
     "CLAY_SENSOR_PROFILES",
+    "CachedSpatialRegridder",
     "CancellationToken",
+    "CheckpointRecord",
+    "ChunkMemoryBudgetExceededError",
     "ClayEncodeResult",
     "ClayMultiSensorEncoder",
     "ClayRuntimeInfo",
@@ -48,16 +63,25 @@ __all__ = [
     "GpResult",
     "GpStatus",
     "JobCancelled",
+    "LocalStageCheckpointer",
     "OutputSink",
     "OutputSizeExceeded",
     "ProvenanceBuilder",
     "SensorKind",
     "SensorProfile",
+    "StageCheckpointProtocol",
     "TileWindow",
+    "TimeChunk",
     "canonical_cog_cache_key",
+    "clear_stage_cache",
     "create_local_context",
     "iter_cog_windows",
+    "iter_time_chunks",
+    "load_npz_fast",
     "pool_dual_ring_tokens",
     "resolve_sensor_profile",
+    "save_npz_fast",
     "stitch_tile_mosaic",
+    "stream_regrid_time_chunks",
+    "write_cog_fast",
 ]

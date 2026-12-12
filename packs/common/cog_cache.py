@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import threading
 import time
 import urllib.request
@@ -590,3 +591,93 @@ class CogCache:
                 self._bytes_cached = max(0, self._bytes_cached - rec.size_bytes)
                 reclaimed += rec.size_bytes
         return reclaimed
+
+
+_FORBIDDEN_CLEAR_ROOTS: frozenset[str] = frozenset(
+    {"/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/opt", "/proc", "/root", "/sbin", "/sys", "/usr", "/var"}
+)
+
+DEFAULT_ML_CACHE_ENV_VARS: tuple[str, ...] = (
+    "HF_HOME",
+    "EARTH2STUDIO_CACHE",
+    "TORCH_HOME",
+    "XDG_CACHE_HOME",
+)
+
+
+def _dir_size_bytes(root: Path) -> int:
+    total = 0
+    for item in root.rglob("*"):
+        if item.is_file() and not item.is_symlink():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _clear_directory_contents(directory: Path) -> int:
+    resolved = directory.resolve(strict=False)
+    if str(resolved) in _FORBIDDEN_CLEAR_ROOTS or len(resolved.parts) <= 1:
+        raise ValueError(f"Refusing to clear protected system directory: {resolved}")
+    if not resolved.exists():
+        return 0
+    if not resolved.is_dir():
+        raise ValueError(f"Expected a directory to clear; got {resolved}")
+
+    reclaimed = 0
+    for child in list(resolved.iterdir()):
+        try:
+            if child.is_symlink() or child.is_file():
+                size = 0 if child.is_symlink() else child.stat().st_size
+                child.unlink(missing_ok=True)
+                reclaimed += size
+            elif child.is_dir():
+                size = _dir_size_bytes(child)
+                shutil.rmtree(child, ignore_errors=False)
+                reclaimed += size
+        except OSError:
+            pass
+    return reclaimed
+
+
+def clear_stage_cache(
+    stage_dirs: Iterable[str | Path] | None = None,
+    *,
+    cog_cache: CogCache | None = None,
+    include_env_caches: bool = False,
+    env_cache_vars: tuple[str, ...] = DEFAULT_ML_CACHE_ENV_VARS,
+) -> dict[str, int]:
+    """Evict Stage A caches before loading Stage B to prevent overlay/scratch ``ENOSPC`` (RS-16).
+
+    Clears unpinned entries from ``cog_cache`` (if supplied), empties any explicitly listed
+    ``stage_dirs`` (leaving the directories themselves intact), and optionally clears
+    environment-configured ML cache directories (``HF_HOME``, ``EARTH2STUDIO_CACHE``,
+    ``TORCH_HOME``, ``XDG_CACHE_HOME``). Returns ``{label: bytes_reclaimed}``.
+    """
+    report: dict[str, int] = {}
+    if cog_cache is not None:
+        report["cog_cache"] = cog_cache.clear()
+
+    seen_dirs: set[Path] = set()
+    for raw_dir in stage_dirs or ():
+        target = Path(raw_dir)
+        resolved = target.resolve(strict=False)
+        if resolved in seen_dirs:
+            continue
+        seen_dirs.add(resolved)
+        report[str(target)] = _clear_directory_contents(target)
+
+    if include_env_caches:
+        for var in env_cache_vars:
+            raw = os.environ.get(var, "").strip()
+            if not raw:
+                continue
+            target = Path(raw)
+            resolved = target.resolve(strict=False)
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
+            report[var] = _clear_directory_contents(target)
+
+    return report
