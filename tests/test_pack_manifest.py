@@ -90,10 +90,30 @@ def test_wildfire_pack_manifest_specifics() -> None:
 
 
 def test_gpu_raster_ops_scale_default_is_null() -> None:
+    from packs.gpu_raster_ops.tool import SUPPORTED_OPERATIONS
+
     data = json.loads((PACKS_DIR / "gpu_raster_ops" / "pack.json").read_text(encoding="utf-8"))
     scale_params = [p for p in data["parameters"] if p["name"] == "scale"]
     assert len(scale_params) == 1
     assert scale_params[0]["default"] is None
+
+    expected_ops = {
+        "surface.hillshade",
+        "surface.viewshed",
+        "raster.zonal-statistics",
+        "surface.slope",
+        "surface.aspect",
+        "surface.rugosity-tri",
+        "surface.rugosity-tpi",
+        "surface.roughness",
+        "raster.spectral-index",
+        "raster.reclassify",
+        "raster.map-algebra",
+    }
+    assert set(data["supportedOperations"]) == expected_ops
+    assert SUPPORTED_OPERATIONS == expected_ops
+    op_param = next(p for p in data["parameters"] if p["name"] == "operation")
+    assert set(op_param["allowedValues"]) == expected_ops
 
 
 def test_maui_psps_pack_manifest_cpu_runtime() -> None:

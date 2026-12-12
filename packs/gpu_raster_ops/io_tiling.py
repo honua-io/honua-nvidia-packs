@@ -12,13 +12,14 @@ Apache-2.0 — zero proprietary dependencies.
 
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import rasterio
@@ -98,6 +99,53 @@ class TorchDeviceTelemetry:
     cuda_available: bool
     cuda_version: str | None
     fallback_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class CogCodecBackendInfo:
+    """Runtime COG compression/codec backend detection summary (RS-08)."""
+
+    codec_backend: Literal["gdal-mt-cpu", "nvtiff-gpu"]
+    nvtiff_available: bool
+    nvcomp_available: bool
+    cuda_available: bool
+    gdal_num_threads: str = "ALL_CPUS"
+
+
+def _module_spec_exists(name: str) -> bool:
+    """Return True if an optional module can be located without importing it."""
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ModuleNotFoundError, ValueError):
+        return False
+
+
+def detect_cog_codec_backend(*, num_threads: str = "ALL_CPUS") -> CogCodecBackendInfo:
+    """Detect optional NVIDIA nvTIFF/nvCOMP GPU codec availability vs. multi-threaded GDAL CPU.
+
+    Returns ``codec_backend="nvtiff-gpu"`` only when an ``nvtiff`` runtime module
+    AND a CUDA device are both available; otherwise falls back cleanly to
+    ``"gdal-mt-cpu"`` (uncompressed tiled staging + ``GDAL_NUM_THREADS=ALL_CPUS``).
+    """
+    nvtiff_avail = _module_spec_exists("nvtiff") or _module_spec_exists("nvidia.nvtiff")
+    nvcomp_avail = _module_spec_exists("nvcomp") or _module_spec_exists("nvidia.nvcomp")
+    try:
+        import torch
+
+        cuda_avail = bool(torch.cuda.is_available())
+    except Exception:
+        cuda_avail = False
+
+    backend: Literal["gdal-mt-cpu", "nvtiff-gpu"] = (
+        "nvtiff-gpu" if (nvtiff_avail and cuda_avail) else "gdal-mt-cpu"
+    )
+    return CogCodecBackendInfo(
+        codec_backend=backend,
+        nvtiff_available=nvtiff_avail,
+        nvcomp_available=nvcomp_avail,
+        cuda_available=cuda_avail,
+        gdal_num_threads=str(num_threads),
+    )
 
 
 def resolve_torch_device(preferred: str = "auto") -> tuple[Any, TorchDeviceTelemetry]:
@@ -385,6 +433,23 @@ def read_tile_float32(
     return read_tile_array(src, window, band=band, preserve_precision=False)
 
 
+def read_tile_bands_float32(
+    src: rasterio.DatasetReader,
+    window: Window,
+    bands: Sequence[int],
+) -> tuple[dict[int, np.ndarray], dict[int, np.ndarray]]:
+    """Read multiple 1-based bands for a tile window as float32 arrays + strict valid masks."""
+    arrays: dict[int, np.ndarray] = {}
+    valids: dict[int, np.ndarray] = {}
+    for band in bands:
+        b = validate_band(src, band)
+        if b not in arrays:
+            arr, valid = read_tile_float32(src, window, band=b)
+            arrays[b] = arr
+            valids[b] = valid
+    return arrays, valids
+
+
 def resolve_pixel_spacing_m(
     crs: CRS | None,
     transform: Affine,
@@ -432,9 +497,15 @@ def _choose_block_size(dim: int, target: int = DEFAULT_COG_BLOCK_PX) -> int:
 class TiledCogWriter:
     """Stream tiled raster outputs to an uncompressed staging GeoTIFF and finalize as a COG.
 
-    When ``as_cog=True``, writes uncompressed tiles during streaming to avoid
-    double-DEFLATE CPU overhead, then performs single-pass multi-threaded
-    (``GDAL_NUM_THREADS=ALL_CPUS``) COG compression and overview generation.
+    Aligns with ``packs.common.fast_io.write_cog_fast`` (RS-08 / RS-18):
+      - When ``as_cog=True`` and ``stage_uncompressed=True`` (default), writes an
+        uncompressed tiled staging GeoTIFF to eliminate double-DEFLATE CPU overhead.
+      - Finalizes in a single multi-threaded (``GDAL_NUM_THREADS=ALL_CPUS``) COG pass
+        preserving ``RESAMPLING="AVERAGE"`` for continuous rasters and ``"NEAREST"``
+        for categorical/viewshed/reclassify outputs, then promotes atomically via
+        ``os.replace``.
+      - Probes optional ``nvtiff``/``nvcomp`` runtime availability and records
+        ``codec_backend`` (``"gdal-mt-cpu"`` | ``"nvtiff-gpu"``) in metadata and tags.
     """
 
     def __init__(
@@ -451,6 +522,8 @@ class TiledCogWriter:
         block_px: int = DEFAULT_COG_BLOCK_PX,
         as_cog: bool = True,
         resampling: str = "AVERAGE",
+        num_threads: str = "ALL_CPUS",
+        stage_uncompressed: bool = True,
         tags: dict[str, str] | None = None,
     ) -> None:
         self.output_path = Path(output_path)
@@ -470,11 +543,18 @@ class TiledCogWriter:
             )
         self.block_px = int(block_px)
         self.as_cog = bool(as_cog)
+        self.num_threads = str(num_threads)
+        self.stage_uncompressed = bool(stage_uncompressed)
+        self.codec_info = detect_cog_codec_backend(num_threads=self.num_threads)
+        self.codec_backend: Literal["gdal-mt-cpu", "nvtiff-gpu"] = self.codec_info.codec_backend
         self.tags = dict(tags or {})
+        self.tags.setdefault("codec_backend", self.codec_backend)
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._stage_path: Path | None = None
         self._dst: rasterio.io.DatasetWriter | None = None
-        self._stage_compression: str = "NONE" if self.as_cog else self.compression
+        self._stage_compression: str = (
+            "NONE" if (self.as_cog and self.stage_uncompressed) else self.compression
+        )
 
     def __enter__(self) -> "TiledCogWriter":
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -502,18 +582,20 @@ class TiledCogWriter:
             "blockysize": blk_y,
             "BIGTIFF": "IF_SAFER",
         }
-        # Only compress directly when NOT writing a staging file for subsequent COG conversion
-        if not self.as_cog:
+        # Only compress directly when NOT writing an uncompressed staging file for COG conversion
+        if not (self.as_cog and self.stage_uncompressed):
             predictor = 3 if self.dtype in {"float32", "float64"} else 2
             profile["compress"] = self.compression
             profile["predictor"] = predictor
+            profile["NUM_THREADS"] = self.num_threads
             self._stage_compression = self.compression
         else:
             self._stage_compression = "NONE"
         if self.nodata is not None:
             profile["nodata"] = self.nodata
 
-        self._dst = rasterio.open(self._stage_path, "w", **profile)
+        with rasterio.Env(GDAL_NUM_THREADS=self.num_threads):
+            self._dst = rasterio.open(self._stage_path, "w", **profile)
         if self.tags:
             self._dst.update_tags(**self.tags)
         return self
@@ -528,48 +610,55 @@ class TiledCogWriter:
         self._dst.write(arr, 1, window=window)
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        tmp_cog: Path | None = None
         try:
             if self._dst is not None:
                 self._dst.close()
                 self._dst = None
             if exc_type is None and self.as_cog and self._stage_path is not None:
                 predictor = "FLOATING_POINT" if self.dtype in {"float32", "float64"} else "STANDARD"
-                with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS") as env:
+                tmp_cog = self.output_path.parent / f".{self.output_path.name}.{os.getpid()}.cog.part"
+                with rasterio.Env(GDAL_NUM_THREADS=self.num_threads) as env:
                     has_cog = "COG" in env.drivers()
                     if has_cog:
                         # GDAL COG driver requires BLOCKSIZE in [64, 128, 256, 512, 1024]
                         blocksize = "128" if min(self.width, self.height) < 128 else "256"
                         rasterio.shutil.copy(
                             self._stage_path,
-                            self.output_path,
+                            tmp_cog,
                             driver="COG",
                             COMPRESS=self.compression,
                             PREDICTOR=predictor,
                             BLOCKSIZE=blocksize,
                             OVERVIEWS="AUTO",
                             RESAMPLING=self.resampling,
-                            NUM_THREADS="ALL_CPUS",
+                            NUM_THREADS=self.num_threads,
                             BIGTIFF="IF_SAFER",
                         )
                     else:
                         gtiff_pred = "3" if self.dtype in {"float32", "float64"} else "2"
                         rasterio.shutil.copy(
                             self._stage_path,
-                            self.output_path,
+                            tmp_cog,
                             driver="GTiff",
                             TILED="YES",
                             COMPRESS=self.compression,
                             PREDICTOR=gtiff_pred,
-                            NUM_THREADS="ALL_CPUS",
+                            NUM_THREADS=self.num_threads,
                             BIGTIFF="IF_SAFER",
                         )
+                os.replace(tmp_cog, self.output_path)
+                tmp_cog = None
         finally:
+            if tmp_cog is not None:
+                tmp_cog.unlink(missing_ok=True)
             if self._tmp_dir is not None:
                 self._tmp_dir.cleanup()
                 self._tmp_dir = None
 
 
 __all__ = [
+    "CogCodecBackendInfo",
     "DEFAULT_ALLOWED_RASTER_HOSTS",
     "DEFAULT_COG_BLOCK_PX",
     "DEFAULT_HILLSHADE_HALO_PX",
@@ -581,10 +670,12 @@ __all__ = [
     "TiledCogWriter",
     "TorchDeviceTelemetry",
     "compute_viewshed_roi_window",
+    "detect_cog_codec_backend",
     "gdal_vsicurl_env",
     "iter_raster_tiles",
     "read_gpu_peak_vram_mb",
     "read_tile_array",
+    "read_tile_bands_float32",
     "read_tile_float32",
     "reset_gpu_peak_memory",
     "resolve_allowed_raster_hosts",

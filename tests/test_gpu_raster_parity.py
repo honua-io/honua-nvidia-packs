@@ -1161,3 +1161,609 @@ def test_load_zones_base64_long_and_slash_without_stat_and_strict_local(
         )
 
 
+# ---------------------------------------------------------------------------
+# 7. RS-09: All 8 Tier-2 GPU Raster Kernels — Strict < 1e-4 Numerical Parity
+# ---------------------------------------------------------------------------
+
+
+def _write_multiband_tif(
+    path: Path,
+    bands: list[np.ndarray],
+    *,
+    dx: float = 10.0,
+    dy: float = 10.0,
+    origin_x: float = 760000.0,
+    origin_y: float = 2310000.0,
+    crs: str = "EPSG:32604",
+    nodata: float | None = -9999.0,
+) -> Affine:
+    h, w = bands[0].shape
+    transform = Affine(dx, 0.0, origin_x, 0.0, -dy, origin_y)
+    with rasterio.open(
+        path,
+        "w",
+        driver="GTiff",
+        height=h,
+        width=w,
+        count=len(bands),
+        dtype="float32",
+        crs=crs,
+        transform=transform,
+        nodata=nodata,
+    ) as dst:
+        for i, arr in enumerate(bands, start=1):
+            dst.write(arr.astype(np.float32), i)
+    return transform
+
+
+def _horn_grad_cpu_ref(
+    dem: np.ndarray,
+    valid: np.ndarray,
+    *,
+    dx: float,
+    dy: float,
+    z_factor: float = 1.0,
+    scale: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    h, w = dem.shape
+    z64 = dem.astype(np.float64)
+    z_eff = z_factor / scale
+    dz_dx = np.zeros((h, w), dtype=np.float64)
+    dz_dy = np.zeros((h, w), dtype=np.float64)
+    v_out = np.zeros((h, w), dtype=bool)
+
+    a = z64[0 : h - 2, 0 : w - 2]
+    b = z64[0 : h - 2, 1 : w - 1]
+    c = z64[0 : h - 2, 2:w]
+    d = z64[1 : h - 1, 0 : w - 2]
+    f = z64[1 : h - 1, 2:w]
+    g = z64[2:h, 0 : w - 2]
+    h_ = z64[2:h, 1 : w - 1]
+    i = z64[2:h, 2:w]
+
+    v_all = (
+        valid[0 : h - 2, 0 : w - 2]
+        & valid[0 : h - 2, 1 : w - 1]
+        & valid[0 : h - 2, 2:w]
+        & valid[1 : h - 1, 0 : w - 2]
+        & valid[1 : h - 1, 1 : w - 1]
+        & valid[1 : h - 1, 2:w]
+        & valid[2:h, 0 : w - 2]
+        & valid[2:h, 1 : w - 1]
+        & valid[2:h, 2:w]
+    )
+    dz_dx[1 : h - 1, 1 : w - 1] = z_eff * ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * dx)
+    dz_dy[1 : h - 1, 1 : w - 1] = z_eff * ((a + 2.0 * b + c) - (g + 2.0 * h_ + i)) / (8.0 * dy)
+    v_out[1 : h - 1, 1 : w - 1] = v_all
+    return dz_dx, dz_dy, v_out
+
+
+def test_slope_parity_degrees_percent_and_epsg4326(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_terrain import SURFACE_FLOAT32_NODATA, run_slope_tiled
+
+    dem, valid = _make_synthetic_volcanic_dem(128, 144, nodata_holes=True)
+    dem_path = tmp_path / "dem_slope.tif"
+    _write_dem_tif(dem_path, dem, dx=10.0, dy=10.0)
+
+    dz_dx, dz_dy, ref_valid = _horn_grad_cpu_ref(dem, valid, dx=10.0, dy=10.0, z_factor=1.2)
+    grad_mag = np.hypot(dz_dx, dz_dy)
+    ref_deg = np.degrees(np.arctan(grad_mag)).astype(np.float32)
+    ref_pct = (100.0 * grad_mag).astype(np.float32)
+
+    out_deg = tmp_path / "slope_deg.tif"
+    out_deg_single = tmp_path / "slope_deg_single.tif"
+    out_pct = tmp_path / "slope_pct.tif"
+
+    st_deg = run_slope_tiled(dem_path, out_deg, units="degrees", z_factor=1.2, tile_px=48)
+    run_slope_tiled(dem_path, out_deg_single, units="degrees", z_factor=1.2, tile_px=256)
+    run_slope_tiled(dem_path, out_pct, units="percent", z_factor=1.2, tile_px=48)
+    assert st_deg.tiles_processed == 9
+
+    with rasterio.open(out_deg) as sd, rasterio.open(out_deg_single) as ss, rasterio.open(out_pct) as sp:
+        gpu_deg = sd.read(1)
+        gpu_deg_s = ss.read(1)
+        gpu_pct = sp.read(1)
+        assert sd.nodata == SURFACE_FLOAT32_NODATA
+
+    np.testing.assert_array_equal(gpu_deg != SURFACE_FLOAT32_NODATA, ref_valid)
+    np.testing.assert_array_equal(gpu_deg == SURFACE_FLOAT32_NODATA, gpu_deg_s == SURFACE_FLOAT32_NODATA)
+    assert float(np.max(np.abs(gpu_deg[ref_valid] - gpu_deg_s[ref_valid]))) < 1e-4
+    assert float(np.max(np.abs(gpu_deg[ref_valid] - ref_deg[ref_valid]))) < 1e-4
+    assert float(np.max(np.abs(gpu_pct[ref_valid] - ref_pct[ref_valid]))) < 1e-4
+
+    # EPSG:4326 geographic DEM with scale=None -> accurate ~5 deg ramp (no 111,000x blowup!)
+    h, w = 48, 48
+    ramp_m = (np.arange(w, dtype=np.float32)[None, :] * (100.0 * math.tan(math.radians(5.0)))).repeat(h, axis=0)
+    lat0 = 20.9
+    deg_lat = 100.0 / 110712.0
+    deg_lon = 100.0 / (111412.84 * math.cos(math.radians(lat0)))
+    geo_path = tmp_path / "slope_4326.tif"
+    _write_dem_tif(
+        geo_path,
+        ramp_m,
+        dx=deg_lon,
+        dy=deg_lat,
+        origin_x=-156.6,
+        origin_y=lat0 + h * deg_lat * 0.5,
+        crs="EPSG:4326",
+    )
+    geo_out = tmp_path / "slope_4326_out.tif"
+    st_geo = run_slope_tiled(geo_path, geo_out, units="degrees", scale=None, tile_px=32)
+    assert 90.0 < st_geo.dx_used < 110.0
+    with rasterio.open(geo_out) as sg:
+        interior = sg.read(1)[2:-2, 2:-2]
+    assert float(np.mean(interior)) == pytest.approx(5.0, abs=0.05)
+
+
+def test_aspect_parity_cardinal_ramps_flat_and_epsg4326(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_terrain import (
+        ASPECT_FLAT_VALUE,
+        SURFACE_FLOAT32_NODATA,
+        compute_aspect_tile_torch,
+        run_aspect_tiled,
+    )
+
+    dem, valid = _make_synthetic_volcanic_dem(128, 144, nodata_holes=True)
+    dem_path = tmp_path / "dem_aspect.tif"
+    _write_dem_tif(dem_path, dem, dx=10.0, dy=10.0)
+
+    dz_dx, dz_dy, ref_valid = _horn_grad_cpu_ref(dem, valid, dx=10.0, dy=10.0)
+    ref_az = np.mod(np.degrees(np.arctan2(-dz_dx, -dz_dy)), 360.0)
+    ref_az = np.where(ref_az >= 360.0, 0.0, ref_az).astype(np.float32)
+
+    out_asp = tmp_path / "aspect.tif"
+    run_aspect_tiled(dem_path, out_asp, tile_px=48)
+    with rasterio.open(out_asp) as src:
+        gpu_asp = src.read(1)
+        assert src.nodata == SURFACE_FLOAT32_NODATA
+
+    np.testing.assert_array_equal(gpu_asp != SURFACE_FLOAT32_NODATA, ref_valid)
+    # Circular angular diff in [0, 180]
+    ang_diff = np.abs(gpu_asp[ref_valid] - ref_az[ref_valid])
+    ang_diff = np.minimum(ang_diff, 360.0 - ang_diff)
+    assert float(np.max(ang_diff)) < 1e-4
+
+    # Cardinal planar slopes + flat plane check
+    rr, cc = np.mgrid[0:16, 0:16].astype(np.float32)
+    v16 = np.ones((16, 16), dtype=bool)
+    # Downslope North (elev increases South = increasing row) -> 0 deg
+    asp_n, _ = compute_aspect_tile_torch(rr * 5.0, v16, dx=10.0, dy=10.0)
+    assert float(asp_n[8, 8]) == pytest.approx(0.0, abs=1e-4)
+    # Downslope East (elev decreases East = decreasing col) -> 90 deg
+    asp_e, _ = compute_aspect_tile_torch(-cc * 5.0, v16, dx=10.0, dy=10.0)
+    assert float(asp_e[8, 8]) == pytest.approx(90.0, abs=1e-4)
+    # Downslope South (elev decreases South = decreasing row) -> 180 deg
+    asp_s, _ = compute_aspect_tile_torch(-rr * 5.0, v16, dx=10.0, dy=10.0)
+    assert float(asp_s[8, 8]) == pytest.approx(180.0, abs=1e-4)
+    # Downslope West (elev increases East = increasing col) -> 270 deg
+    asp_w, _ = compute_aspect_tile_torch(cc * 5.0, v16, dx=10.0, dy=10.0)
+    assert float(asp_w[8, 8]) == pytest.approx(270.0, abs=1e-4)
+    # Flat terrain -> -1.0
+    asp_flat, v_flat = compute_aspect_tile_torch(np.full((16, 16), 250.0, dtype=np.float32), v16, dx=10.0, dy=10.0)
+    assert bool(v_flat[8, 8]) is True
+    assert float(asp_flat[8, 8]) == ASPECT_FLAT_VALUE
+
+    # Geographic EPSG:4326 south-facing ramp -> 180 deg
+    geo_path = tmp_path / "aspect_4326.tif"
+    _write_dem_tif(
+        geo_path,
+        (-rr * 5.0).astype(np.float32),
+        dx=0.001,
+        dy=0.001,
+        origin_x=-122.2,
+        origin_y=37.2,
+        crs="EPSG:4326",
+    )
+    geo_out = tmp_path / "aspect_4326_out.tif"
+    run_aspect_tiled(geo_path, geo_out, scale=None, tile_px=16)
+    with rasterio.open(geo_out) as sg:
+        assert float(sg.read(1)[8, 8]) == pytest.approx(180.0, abs=1e-4)
+
+
+def test_morphology_tri_tpi_and_roughness_parity_and_halos(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_morphology import (
+        MORPHOLOGY_FLOAT32_NODATA,
+        run_roughness_tiled,
+        run_tpi_tiled,
+        run_tri_tiled,
+    )
+
+    dem, valid = _make_synthetic_volcanic_dem(96, 112, nodata_holes=True)
+    dem_path = tmp_path / "dem_morph.tif"
+    _write_dem_tif(dem_path, dem, dx=10.0, dy=10.0)
+    h, w = dem.shape
+    z64 = dem.astype(np.float64)
+
+    # 1) Riley TRI reference (strict 3x3)
+    ref_tri = np.full((h, w), MORPHOLOGY_FLOAT32_NODATA, dtype=np.float32)
+    ref_tri_valid = np.zeros((h, w), dtype=bool)
+    for r in range(1, h - 1):
+        for c in range(1, w - 1):
+            vp = valid[r - 1 : r + 2, c - 1 : c + 2]
+            if np.all(vp):
+                zp = z64[r - 1 : r + 2, c - 1 : c + 2]
+                ref_tri[r, c] = float(np.sqrt(np.sum((zp - zp[1, 1]) ** 2)))
+                ref_tri_valid[r, c] = True
+
+    tri_out = tmp_path / "tri.tif"
+    run_tri_tiled(dem_path, tri_out, tile_px=32, halo_px=2)
+    with rasterio.open(tri_out) as st:
+        gpu_tri = st.read(1)
+    np.testing.assert_array_equal(gpu_tri != MORPHOLOGY_FLOAT32_NODATA, ref_tri_valid)
+    assert float(np.max(np.abs(gpu_tri[ref_tri_valid] - ref_tri[ref_tri_valid]))) < 1e-4
+
+    # 2) TPI reference (masked neighborhood mean) for BOTH window_radius=1 and window_radius=3
+    for radius in (1, 3):
+        ref_tpi = np.full((h, w), MORPHOLOGY_FLOAT32_NODATA, dtype=np.float32)
+        ref_tpi_valid = np.zeros((h, w), dtype=bool)
+        for r in range(h):
+            r0, r1 = max(0, r - radius), min(h, r + radius + 1)
+            for c in range(w):
+                if not valid[r, c]:
+                    continue
+                c0, c1 = max(0, c - radius), min(w, c + radius + 1)
+                vp = valid[r0:r1, c0:c1].copy()
+                vp[r - r0, c - c0] = False
+                if np.any(vp):
+                    zp = z64[r0:r1, c0:c1]
+                    ref_tpi[r, c] = float(z64[r, c] - np.mean(zp[vp]))
+                    ref_tpi_valid[r, c] = True
+
+        tpi_multi = tmp_path / f"tpi_r{radius}_multi.tif"
+        tpi_single = tmp_path / f"tpi_r{radius}_single.tif"
+        st_tpi = run_tpi_tiled(dem_path, tpi_multi, window_radius=radius, tile_px=32)
+        run_tpi_tiled(dem_path, tpi_single, window_radius=radius, tile_px=256)
+        assert st_tpi.halo_px == radius
+
+        with rasterio.open(tpi_multi) as sm, rasterio.open(tpi_single) as ss:
+            gpu_tpi = sm.read(1)
+            gpu_tpi_s = ss.read(1)
+        np.testing.assert_array_equal(gpu_tpi != MORPHOLOGY_FLOAT32_NODATA, ref_tpi_valid)
+        assert float(np.max(np.abs(gpu_tpi[ref_tpi_valid] - gpu_tpi_s[ref_tpi_valid]))) < 1e-4
+        assert float(np.max(np.abs(gpu_tpi[ref_tpi_valid] - ref_tpi[ref_tpi_valid]))) < 1e-4
+
+    # 3) Roughness reference (max - min over 3x3 valid neighborhood)
+    ref_rough = np.full((h, w), MORPHOLOGY_FLOAT32_NODATA, dtype=np.float32)
+    ref_rough_valid = np.zeros((h, w), dtype=bool)
+    for r in range(h):
+        r0, r1 = max(0, r - 1), min(h, r + 2)
+        for c in range(w):
+            if not valid[r, c]:
+                continue
+            c0, c1 = max(0, c - 1), min(w, c + 2)
+            vp = valid[r0:r1, c0:c1]
+            zp = z64[r0:r1, c0:c1][vp]
+            ref_rough[r, c] = float(np.max(zp) - np.min(zp))
+            ref_rough_valid[r, c] = True
+
+    rough_out = tmp_path / "rough.tif"
+    run_roughness_tiled(dem_path, rough_out, tile_px=32, halo_px=2)
+    with rasterio.open(rough_out) as sr:
+        gpu_rough = sr.read(1)
+    np.testing.assert_array_equal(gpu_rough != MORPHOLOGY_FLOAT32_NODATA, ref_rough_valid)
+    assert float(np.max(np.abs(gpu_rough[ref_rough_valid] - ref_rough[ref_rough_valid]))) < 1e-4
+
+
+def test_spectral_index_all_eight_indices_and_zero_denom_nodata_guards(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_raster_math import (
+        RASTER_MATH_FLOAT32_NODATA,
+        run_spectral_index_tiled,
+    )
+
+    rng = np.random.default_rng(42)
+    h, w = 64, 80
+    blue = rng.uniform(0.05, 0.25, size=(h, w)).astype(np.float32)
+    green = rng.uniform(0.08, 0.35, size=(h, w)).astype(np.float32)
+    red = rng.uniform(0.05, 0.40, size=(h, w)).astype(np.float32)
+    nir = rng.uniform(0.15, 0.80, size=(h, w)).astype(np.float32)
+    swir1 = rng.uniform(0.05, 0.45, size=(h, w)).astype(np.float32)
+    swir2 = rng.uniform(0.03, 0.40, size=(h, w)).astype(np.float32)
+    post_nir = rng.uniform(0.05, 0.40, size=(h, w)).astype(np.float32)
+    post_swir2 = rng.uniform(0.10, 0.55, size=(h, w)).astype(np.float32)
+
+    # Inject zero-denominator pixel and NoData pixel
+    nir[5, 5] = 0.0
+    red[5, 5] = 0.0
+    green[5, 5] = 0.0
+    swir1[5, 5] = 0.0
+    swir2[5, 5] = 0.0
+    post_nir[5, 5] = 0.0
+    post_swir2[5, 5] = 0.0
+    nir[10:14, 10:14] = -9999.0
+
+    # Multi-band COG (8 bands)
+    mb_path = tmp_path / "s2_stack.tif"
+    _write_multiband_tif(mb_path, [blue, green, red, nir, swir1, swir2, post_nir, post_swir2])
+    bmap = {
+        "blue": 1,
+        "green": 2,
+        "red": 3,
+        "nir": 4,
+        "swir1": 5,
+        "swir": 5,
+        "swir2": 6,
+        "pre_nir": 4,
+        "pre_swir2": 6,
+        "post_nir": 7,
+        "post_swir2": 8,
+    }
+
+    valid_base = nir != -9999.0
+    b64, g64, r64, n64 = blue.astype(np.float64), green.astype(np.float64), red.astype(np.float64), nir.astype(np.float64)
+    s1_64, s2_64 = swir1.astype(np.float64), swir2.astype(np.float64)
+    pn64, ps2_64 = post_nir.astype(np.float64), post_swir2.astype(np.float64)
+
+    expected_map = {
+        "ndvi": ((n64 - r64), (n64 + r64), 1.0),
+        "ndwi": ((g64 - n64), (g64 + n64), 1.0),
+        "ndbi": ((s1_64 - n64), (s1_64 + n64), 1.0),
+        "savi": ((n64 - r64), (n64 + r64 + 0.5), 1.5),
+        "evi": ((n64 - r64), (n64 + 6.0 * r64 - 7.5 * b64 + 1.0), 2.5),
+        "nbr": ((n64 - s2_64), (n64 + s2_64), 1.0),
+        "ndmi": ((n64 - s1_64), (n64 + s1_64), 1.0),
+    }
+
+    for idx_name, (num, den, mult) in expected_map.items():
+        out_tif = tmp_path / f"{idx_name}.tif"
+        run_spectral_index_tiled(out_tif, index=idx_name, source=mb_path, band_map=bmap, tile_px=32)
+        with rasterio.open(out_tif) as src:
+            gpu_arr = src.read(1)
+        ok = valid_base & (np.abs(den) > 1e-12)
+        ref = np.where(ok, mult * num / np.where(ok, den, 1.0), RASTER_MATH_FLOAT32_NODATA).astype(np.float32)
+        np.testing.assert_array_equal(gpu_arr != RASTER_MATH_FLOAT32_NODATA, ok)
+        assert float(np.max(np.abs(gpu_arr[ok] - ref[ok]))) < 1e-4
+        # Zero-denominator pixel for ratio indices with 0+0 must be NoData
+        if idx_name in {"ndvi", "ndwi", "ndbi", "nbr", "ndmi"}:
+            assert gpu_arr[5, 5] == RASTER_MATH_FLOAT32_NODATA
+
+    # dNBR from 4 bands (pre_nir, pre_swir2, post_nir, post_swir2)
+    dnbr_out = tmp_path / "dnbr.tif"
+    run_spectral_index_tiled(dnbr_out, index="dnbr", source=mb_path, band_map=bmap, tile_px=32)
+    with rasterio.open(dnbr_out) as src:
+        gpu_dnbr = src.read(1)
+    ok_dnbr = valid_base & (np.abs(n64 + s2_64) > 1e-12) & (np.abs(pn64 + ps2_64) > 1e-12)
+    ref_dnbr = (
+        (n64 - s2_64) / np.where(ok_dnbr, n64 + s2_64, 1.0)
+        - (pn64 - ps2_64) / np.where(ok_dnbr, pn64 + ps2_64, 1.0)
+    ).astype(np.float32)
+    np.testing.assert_array_equal(gpu_dnbr != RASTER_MATH_FLOAT32_NODATA, ok_dnbr)
+    assert float(np.max(np.abs(gpu_dnbr[ok_dnbr] - ref_dnbr[ok_dnbr]))) < 1e-4
+
+    # Separate per-role GeoTIFF sources (honua-server GdalRasterSpectralIndex pattern)
+    nir_tif = tmp_path / "nir.tif"
+    red_tif = tmp_path / "red.tif"
+    _write_dem_tif(nir_tif, nir)
+    _write_dem_tif(red_tif, red)
+    sep_out = tmp_path / "ndvi_sep.tif"
+    run_spectral_index_tiled(sep_out, index="ndvi", role_sources={"nir": nir_tif, "red": red_tif}, tile_px=32)
+    with rasterio.open(sep_out) as s_sep, rasterio.open(tmp_path / "ndvi.tif") as s_mb:
+        np.testing.assert_allclose(s_sep.read(1), s_mb.read(1), atol=1e-6)
+
+
+def test_reclassify_bucketize_mixed_lut_and_nodata_preservation(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_raster_math import run_reclassify_tiled
+
+    arr = np.linspace(-5.0, 105.0, 64 * 64, dtype=np.float32).reshape((64, 64))
+    arr[0:6, 0:6] = -9999.0
+    arr[10, 10] = 25.0
+    src_path = tmp_path / "reclass_in.tif"
+    _write_dem_tif(src_path, arr, nodata=-9999.0)
+    valid = arr != -9999.0
+
+    # 1) Monotonic non-overlapping half-open ranges -> torch.bucketize fastpath
+    out_fast = tmp_path / "reclass_fast.tif"
+    st_fast = run_reclassify_tiled(
+        src_path,
+        out_fast,
+        remap="0..20:1; 20..50:2; 60..100:3",
+        default_value=0.0,
+        output_dtype="uint8",
+        nodata=255,
+        tile_px=32,
+    )
+    assert (st_fast.details or {}).get("bucketizeFastpath") is True
+    with rasterio.open(out_fast) as sf:
+        gpu_fast = sf.read(1)
+        assert sf.nodata == 255
+        assert sf.dtypes == ("uint8",)
+
+    ref_fast = np.zeros_like(arr, dtype=np.uint8)
+    ref_fast[valid & (arr >= 0.0) & (arr < 20.0)] = 1
+    ref_fast[valid & (arr >= 20.0) & (arr < 50.0)] = 2
+    ref_fast[valid & (arr >= 60.0) & (arr < 100.0)] = 3
+    ref_fast[~valid] = 255
+    np.testing.assert_array_equal(gpu_fast, ref_fast)
+
+    # 2) Mixed exact + range precedence (first rule wins)
+    out_mix = tmp_path / "reclass_mix.tif"
+    run_reclassify_tiled(
+        src_path,
+        out_mix,
+        remap="25:99; 0..50:1; 50..110:2",
+        output_dtype="float32",
+        tile_px=32,
+    )
+    with rasterio.open(out_mix) as sm:
+        gpu_mix = sm.read(1)
+    assert gpu_mix[10, 10] == pytest.approx(99.0, abs=1e-5)
+    assert np.all(gpu_mix[0:6, 0:6] == -9999.0)
+
+
+def test_map_algebra_parity_and_strict_unsafe_ast_rejection(tmp_path: Path) -> None:
+    from packs.gpu_raster_ops.kernels_raster_math import (
+        RASTER_MATH_FLOAT32_NODATA,
+        UnsafeMapAlgebraExpressionError,
+        compile_map_algebra_expression,
+        run_map_algebra_tiled,
+    )
+
+    rng = np.random.default_rng(7)
+    b1 = rng.uniform(1.0, 10.0, size=(64, 64)).astype(np.float32)
+    b2 = rng.uniform(0.5, 5.0, size=(64, 64)).astype(np.float32)
+    b3 = rng.uniform(-2.0, 2.0, size=(64, 64)).astype(np.float32)
+    b1[0:4, 0:4] = -9999.0
+    b2[20, 20] = 0.0  # triggers division by zero -> NoData
+
+    mb_path = tmp_path / "algebra_in.tif"
+    _write_multiband_tif(mb_path, [b1, b2, b3])
+
+    expr = "where(b1 > 4.0, clip(sqrt(b1) + log(b2 + 1.0) + sin(b3) - cos(b3) + min(b1, b2) + max(b2, 1.0) + abs(b3) ** 2, 0.0, 50.0), exp(b3) / b2)"
+    out_alg = tmp_path / "algebra_out.tif"
+    run_map_algebra_tiled(out_alg, expression=expr, source=mb_path, tile_px=32)
+
+    valid_in = b1 != -9999.0
+    b1_64, b2_64, b3_64 = b1.astype(np.float64), b2.astype(np.float64), b3.astype(np.float64)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        branch_t = np.clip(
+            np.sqrt(np.where(valid_in, b1_64, 1.0))
+            + np.log(b2_64 + 1.0)
+            + np.sin(b3_64)
+            - np.cos(b3_64)
+            + np.minimum(b1_64, b2_64)
+            + np.maximum(b2_64, 1.0)
+            + np.abs(b3_64) ** 2,
+            0.0,
+            50.0,
+        )
+        branch_f = np.exp(b3_64) / b2_64
+        ref = np.where(b1_64 > 4.0, branch_t, branch_f)
+    ref_ok = valid_in & np.isfinite(ref)
+
+    with rasterio.open(out_alg) as src:
+        gpu_alg = src.read(1)
+    np.testing.assert_array_equal(gpu_alg != RASTER_MATH_FLOAT32_NODATA, ref_ok)
+    assert float(np.max(np.abs(gpu_alg[ref_ok] - ref[ref_ok]))) < 1e-4
+
+    # Multi-file sources with A/B notation (honua-server parity)
+    f1, f2 = tmp_path / "a.tif", tmp_path / "b.tif"
+    _write_dem_tif(f1, b1)
+    _write_dem_tif(f2, b2)
+    out_ab = tmp_path / "algebra_ab.tif"
+    run_map_algebra_tiled(out_ab, expression="(A - B) / (A + B)", sources=[f1, f2], tile_px=32)
+    with rasterio.open(out_ab) as sab:
+        gpu_ab = sab.read(1)
+    ref_ab = ((b1_64 - b2_64) / (b1_64 + b2_64)).astype(np.float32)
+    assert float(np.max(np.abs(gpu_ab[valid_in] - ref_ab[valid_in]))) < 1e-4
+
+    # Strict AST rejection of ALL unsafe / disallowed expressions (ZERO eval/exec!)
+    unsafe_cases = [
+        "__import__('os').system('id')",
+        "eval('b1 + 1')",
+        "exec('x = 1')",
+        "open('/etc/passwd').read()",
+        "b1.__class__.__mro__",
+        "b1[0]",
+        "(lambda x: x + 1)(b1)",
+        "[b1 for _ in range(1)]",
+        "'hello'",
+        "b1 + b99",
+        "1 + 2",
+        "abs(x=b1)",
+        "b1 // 2",
+        "pow(b1, 2)",
+        "b1 and b2",
+        "b1 if b1 > 0 else b2",
+    ]
+    for bad_expr in unsafe_cases:
+        with pytest.raises(UnsafeMapAlgebraExpressionError):
+            compile_map_algebra_expression(bad_expr, num_bands=3)
+
+
+def test_rs08_codec_backend_hook_and_nearest_categorical_resampling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from packs.gpu_raster_ops import io_tiling
+
+    # Default CPU environment -> gdal-mt-cpu
+    info_cpu = io_tiling.detect_cog_codec_backend()
+    assert info_cpu.codec_backend == "gdal-mt-cpu"
+    assert info_cpu.gdal_num_threads == "ALL_CPUS"
+
+    # Simulated CUDA + nvTIFF runtime -> nvtiff-gpu
+    import torch
+
+    monkeypatch.setattr(io_tiling, "_module_spec_exists", lambda name: name in {"nvtiff", "nvcomp"})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    info_gpu = io_tiling.detect_cog_codec_backend()
+    assert info_gpu.codec_backend == "nvtiff-gpu"
+    assert info_gpu.nvtiff_available is True
+    assert info_gpu.nvcomp_available is True
+
+    # Reset and verify codec_backend tag + NEAREST resampling in TiledCogWriter
+    monkeypatch.undo()
+    arr = np.full((64, 64), 3, dtype=np.uint8)
+    out_cat = tmp_path / "cat_cog.tif"
+    transform = Affine(10.0, 0.0, 760000.0, 0.0, -10.0, 2310000.0)
+    with io_tiling.TiledCogWriter(
+        out_cat,
+        height=64,
+        width=64,
+        dtype="uint8",
+        crs="EPSG:32604",
+        transform=transform,
+        nodata=255,
+        as_cog=True,
+        resampling="NEAREST",
+    ) as writer:
+        assert writer._stage_compression == "NONE"
+        assert writer.codec_backend == "gdal-mt-cpu"
+        writer.write_window(arr, rasterio.windows.Window(0, 0, 64, 64))
+    with rasterio.open(out_cat) as src:
+        assert src.tags().get("codec_backend") == "gdal-mt-cpu"
+        np.testing.assert_array_equal(src.read(1), arr)
+
+
+def test_pack_execute_all_eleven_operations_end_to_end(tmp_path: Path) -> None:
+    dem, _ = _make_synthetic_volcanic_dem(64, 64, nodata_holes=True)
+    dem_path = tmp_path / "dem11.tif"
+    transform = _write_dem_tif(dem_path, dem, dx=10.0, dy=10.0)
+    obs_x, obs_y = transform @ (32.5, 32.5)
+
+    rng = np.random.default_rng(11)
+    mb_path = tmp_path / "mb11.tif"
+    _write_multiband_tif(
+        mb_path,
+        [
+            rng.uniform(0.1, 0.4, size=(64, 64)).astype(np.float32),
+            rng.uniform(0.2, 0.8, size=(64, 64)).astype(np.float32),
+        ],
+    )
+
+    x0, y0 = transform @ (8, 8)
+    x1, y1 = transform @ (56, 56)
+    zones_path = tmp_path / "zones11.geojson"
+    gpd.GeoDataFrame(
+        {"zone_id": ["Z1"]},
+        geometry=[box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))],
+        crs="EPSG:32604",
+    ).to_file(zones_path, driver="GeoJSON")
+
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        ("surface.hillshade", {"source": str(dem_path), "tile_px": 32}, "hillshade.tif"),
+        ("surface.viewshed", {"source": str(dem_path), "obs_x": obs_x, "obs_y": obs_y, "tile_px": 32}, "viewshed.tif"),
+        ("raster.zonal-statistics", {"source": str(dem_path), "zones": str(zones_path), "tile_px": 32}, "zonal_stats.parquet"),
+        ("surface.slope", {"source": str(dem_path), "units": "degrees", "tile_px": 32}, "slope.tif"),
+        ("surface.aspect", {"source": str(dem_path), "tile_px": 32}, "aspect.tif"),
+        ("surface.rugosity-tri", {"source": str(dem_path), "tile_px": 32}, "rugosity_tri.tif"),
+        ("surface.rugosity-tpi", {"source": str(dem_path), "window_radius": 2, "tile_px": 32}, "rugosity_tpi.tif"),
+        ("surface.roughness", {"source": str(dem_path), "tile_px": 32}, "roughness.tif"),
+        ("raster.spectral-index", {"source": str(mb_path), "index": "ndvi", "band_map": {"red": 1, "nir": 2}, "tile_px": 32}, "spectral_index.tif"),
+        ("raster.reclassify", {"source": str(dem_path), "remap": "2000..2500:1; 2500..3200:2", "default_value": 0, "output_dtype": "uint8", "tile_px": 32}, "reclassify.tif"),
+        ("raster.map-algebra", {"source": str(mb_path), "expression": "clip((b2 - b1) / (b2 + b1), -1.0, 1.0)", "tile_px": 32}, "map_algebra.tif"),
+    ]
+    assert {c[0] for c in cases} == SUPPORTED_OPERATIONS
+
+    for op_id, op_params, expected_artifact in cases:
+        wd = tmp_path / f"exec_{op_id.replace('.', '_').replace('-', '_')}"
+        ctx = create_local_context(params={"operation": op_id, **op_params}, workdir=wd)
+        res = execute(ctx)
+        assert res.ok, f"{op_id} failed: {res.message}"
+        names = {a.name for a in ctx.output.artifacts}
+        assert expected_artifact in names
+        assert {"trace.json", "provenance.json"}.issubset(names)
+        prov = json.loads((wd / "provenance.json").read_text(encoding="utf-8"))
+        assert prov["processId"] == op_id
+        assert prov["summary"]["gpuTelemetry"]["codecBackend"] in {"gdal-mt-cpu", "nvtiff-gpu"}
+
+
+
