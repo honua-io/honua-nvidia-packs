@@ -31,6 +31,39 @@ from typing import Any
 
 import numpy as np
 
+from .geonemo_subpatch import (
+    DEFAULT_CLAY_CHIP_SIZE,
+    DEFAULT_CLAY_PATCH_SIZE,
+    DEFAULT_GEONEMO_HARDWARE_PREFERENCE,
+    DEFAULT_PLACEBO_SHIFT_M,
+    DEFAULT_SUBPATCH_CROP_SIZE,
+    DEFAULT_SUBPATCH_UPSAMPLE_FACTOR,
+    S2_BLUE_DARK_PIXEL_WARNING_DN,
+    S2_BOA_OFFSET_DN,
+    S2_BOA_OFFSET_REFLECTANCE,
+    S2_PB04_BASELINE,
+    S2_PHYSICAL_GSD_M,
+    T4_TO_AMPERE_SPEEDUP,
+    VIT_CENTER_PATCH_GEOMETRIC_PX,
+    VIT_CENTER_PATCH_RC,
+    GeoNeMoHardwarePreference,
+    S2BoaAudit,
+    SubPatchEmbeddings,
+    TokenPoolingMode,
+    UnsupportedGpuPrecisionError,
+    apply_spatial_shift_placebo,
+    assess_bf16_hardware,
+    build_subpatch_token_masks,
+    compute_subpixel_grid_coords,
+    cosine_distance_rows,
+    detect_s2_processing_baseline,
+    extract_subpatch_crops,
+    harmonize_s2_boa_reflectance,
+    needs_s2_boa_offset_subtraction,
+    pool_subpatch_tokens,
+    resolve_token_pooling_mode,
+    upsample_subpatch_chips,
+)
 from .weights import verify_checkpoint_sha256
 
 
@@ -219,6 +252,10 @@ class ClayEncodeResult:
     spatial_tokens: np.ndarray | None = None
     dual_ring: DualRingEmbedding | None = None
     geonemo_space_id: str | None = None
+    subpatch: SubPatchEmbeddings | None = None
+    pooled_embeddings: np.ndarray | None = None
+    boa_audit: S2BoaAudit | None = None
+    hardware_info: dict[str, Any] | None = None
 
 
 def encode_time_sincos(dt: str | datetime) -> np.ndarray:
@@ -654,10 +691,37 @@ class ClayMultiSensorEncoder:
         dual_ring_config: DualRingPoolingConfig | None = None,
         auto_scale: bool = False,
         batch_size: int = 32,
+        subpatch_upsample_factor: int = 1,
+        subpx_offsets: np.ndarray | None = None,
+        subpatch_out_size: int = DEFAULT_CLAY_CHIP_SIZE,
+        token_pooling: str | TokenPoolingMode | None = None,
+        processing_baseline: float | str | None = None,
+        boa_offset_applied: bool | None = None,
+        stac_item: dict[str, Any] | None = None,
+        require_native_bf16: bool = False,
     ) -> ClayEncodeResult:
-        """Encode ``[B, C, H, W]`` (or single ``[C, H, W]``) chips for S2, NAIP, or S1 SAR."""
+        """Encode ``[B, C, H, W]`` (or single ``[C, H, W]``) chips for S2, NAIP, or S1 SAR.
+
+        When ``subpatch_upsample_factor > 1`` (e.g. ``4`` for 10 m Sentinel-2 parcel triage),
+        compact native crops (e.g. ``72x72``) are bilinearly upsampled on-GPU (or CPU fallback)
+        via ``F.grid_sample(..., align_corners=False)`` so building centroids map to
+        ``(123.5, 123.5)`` (exact center of ViT patch ``(15, 15)``) while passing the **true
+        physical ``gsd_m``** (``10.0`` m for Sentinel-2) to Clay v1.5.
+        """
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1; got {batch_size}.")
+        if subpatch_upsample_factor < 1:
+            raise ValueError(
+                f"subpatch_upsample_factor must be >= 1; got {subpatch_upsample_factor}."
+            )
+
+        hw_info = assess_bf16_hardware(
+            device=self._device,
+            require_native_bf16=require_native_bf16,
+        )
+        pooling_mode = (
+            resolve_token_pooling_mode(token_pooling) if token_pooling is not None else None
+        )
 
         profile = resolve_sensor_profile(sensor)
         arr = np.asarray(chips, dtype=np.float32)
@@ -669,6 +733,32 @@ class ClayMultiSensorEncoder:
             raise ValueError(
                 f"Sensor {profile.kind.value!r} requires {profile.num_bands} bands "
                 f"{profile.band_names}; got {arr.shape[1]}."
+            )
+
+        boa_audit: S2BoaAudit | None = None
+        if profile.kind is SensorKind.SENTINEL2 and (
+            processing_baseline is not None
+            or boa_offset_applied is not None
+            or stac_item is not None
+        ):
+            harmonized = harmonize_s2_boa_reflectance(
+                arr,
+                processing_baseline=processing_baseline,
+                boa_offset_applied=boa_offset_applied,
+                stac_item=stac_item,
+                scale="auto",
+                return_audit=True,
+            )
+            assert isinstance(harmonized, tuple)
+            arr, boa_audit = harmonized
+
+        if subpatch_upsample_factor > 1:
+            arr = upsample_subpatch_chips(
+                arr,
+                subpx_offsets=subpx_offsets,
+                upsample_factor=subpatch_upsample_factor,
+                out_size=subpatch_out_size,
+                device=self._device,
             )
 
         batch_n, _, h, w = arr.shape
@@ -684,7 +774,8 @@ class ClayMultiSensorEncoder:
             longitudes=longitudes,
         )
 
-        need_tokens = bool(return_spatial_tokens or dual_ring)
+        need_subpatch_pool = pooling_mode is not None or subpatch_upsample_factor > 1
+        need_tokens = bool(return_spatial_tokens or dual_ring or need_subpatch_pool)
 
         # Path 1: Sentinel-2 CLS-only -> canonical NVIDIA GeoNeMo ClayEncoder (NEVER used for NAIP/S1).
         if (
@@ -706,9 +797,13 @@ class ClayMultiSensorEncoder:
                 spatial_tokens=None,
                 dual_ring=None,
                 geonemo_space_id=self.geonemo_space_id,
+                subpatch=None,
+                pooled_embeddings=cls_emb,
+                boa_audit=boa_audit,
+                hardware_info=hw_info,
             )
 
-        # Normalize using exact per-sensor Clay v1.5 radiometry stats.
+        # Normalize using exact per-sensor Clay v1.5 radiometry stats (keeping true physical gsd_m!).
         normalized = profile.normalize(arr, auto_scale=auto_scale)
 
         # Path 2: claymodel EmbeddingEncoder (supports NAIP, S1, and S2 full token grids).
@@ -725,7 +820,7 @@ class ClayMultiSensorEncoder:
                 if need_tokens:
                     raise RuntimeError(
                         "Configured claymodel encoder returned 2D CLS embeddings [B, D] "
-                        "without spatial tokens [B, 1+N, D], cannot compute dual-ring pooling."
+                        "without spatial tokens [B, 1+N, D], cannot compute spatial-token pooling."
                     )
                 return ClayEncodeResult(
                     sensor=profile.kind,
@@ -733,6 +828,10 @@ class ClayMultiSensorEncoder:
                     cls_embeddings=raw_out,
                     spatial_tokens=None,
                     dual_ring=None,
+                    subpatch=None,
+                    pooled_embeddings=raw_out,
+                    boa_audit=boa_audit,
+                    hardware_info=hw_info,
                 )
             tokens = raw_out
         else:
@@ -747,11 +846,14 @@ class ClayMultiSensorEncoder:
             backend_name = f"offline-patch-token-fallback-{profile.kind.value}"
 
         cls_emb = tokens[:, 0, :].astype(np.float32, copy=False)
-        spatial_tokens = tokens[:, 1:, :].astype(np.float32, copy=False) if return_spatial_tokens else None
+        spatial_tokens = (
+            tokens[:, 1:, :].astype(np.float32, copy=False) if return_spatial_tokens else None
+        )
+        grid_h = h // profile.patch_size
+        grid_w = w // profile.patch_size
+
         dual_ring_emb: DualRingEmbedding | None = None
         if dual_ring:
-            grid_h = h // profile.patch_size
-            grid_w = w // profile.patch_size
             dual_ring_emb = pool_dual_ring_tokens(
                 tokens,
                 gsd_m=profile.gsd_m,
@@ -761,6 +863,23 @@ class ClayMultiSensorEncoder:
                 config=dual_ring_config,
             )
 
+        subpatch_emb: SubPatchEmbeddings | None = None
+        pooled_emb: np.ndarray | None = None
+        if need_subpatch_pool and grid_h >= 4 and grid_w >= 4:
+            subpatch_emb = pool_subpatch_tokens(
+                tokens,
+                physical_gsd_m=profile.gsd_m,
+                upsample_factor=subpatch_upsample_factor,
+                patch_size=profile.patch_size,
+                grid_shape=(grid_h, grid_w),
+                has_cls_token=True,
+            )
+            pooled_emb = (
+                subpatch_emb.select(pooling_mode)
+                if pooling_mode is not None
+                else subpatch_emb.ctr1
+            )
+
         return ClayEncodeResult(
             sensor=profile.kind,
             backend=backend_name,
@@ -768,4 +887,92 @@ class ClayMultiSensorEncoder:
             spatial_tokens=spatial_tokens,
             dual_ring=dual_ring_emb,
             geonemo_space_id=None,
+            subpatch=subpatch_emb,
+            pooled_embeddings=pooled_emb,
+            boa_audit=boa_audit,
+            hardware_info=hw_info,
         )
+
+    def encode_s2_subpatch(
+        self,
+        chips: np.ndarray,
+        *,
+        subpx_offsets: np.ndarray | None = None,
+        subpatch_upsample_factor: int = DEFAULT_SUBPATCH_UPSAMPLE_FACTOR,
+        token_pooling: str | TokenPoolingMode = TokenPoolingMode.CTR1_PLUS_RING,
+        datetimes: str | datetime | Sequence[str | datetime] = "2020-06-18T18:59:21Z",
+        latitudes: float | Sequence[float] = 37.15,
+        longitudes: float | Sequence[float] = -122.20,
+        processing_baseline: float | str | None = None,
+        boa_offset_applied: bool | None = None,
+        stac_item: dict[str, Any] | None = None,
+        auto_scale: bool = True,
+        batch_size: int = 64,
+        require_native_bf16: bool = True,
+    ) -> ClayEncodeResult:
+        """High-level 4x sub-patch Sentinel-2 parcel triage encoder passing true ``gsd=10.0`` m."""
+        return self.encode(
+            SensorKind.SENTINEL2,
+            chips,
+            datetimes=datetimes,
+            latitudes=latitudes,
+            longitudes=longitudes,
+            auto_scale=auto_scale,
+            batch_size=batch_size,
+            subpatch_upsample_factor=subpatch_upsample_factor,
+            subpx_offsets=subpx_offsets,
+            subpatch_out_size=DEFAULT_CLAY_CHIP_SIZE,
+            token_pooling=token_pooling,
+            processing_baseline=processing_baseline,
+            boa_offset_applied=boa_offset_applied,
+            stac_item=stac_item,
+            require_native_bf16=require_native_bf16,
+        )
+
+
+__all__ = [
+    "CLAY_SENSOR_PROFILES",
+    "DEFAULT_CLAY_CHIP_SIZE",
+    "DEFAULT_CLAY_PATCH_SIZE",
+    "DEFAULT_GEONEMO_HARDWARE_PREFERENCE",
+    "DEFAULT_PLACEBO_SHIFT_M",
+    "DEFAULT_SUBPATCH_CROP_SIZE",
+    "DEFAULT_SUBPATCH_UPSAMPLE_FACTOR",
+    "S2_BLUE_DARK_PIXEL_WARNING_DN",
+    "S2_BOA_OFFSET_DN",
+    "S2_BOA_OFFSET_REFLECTANCE",
+    "S2_PB04_BASELINE",
+    "S2_PHYSICAL_GSD_M",
+    "T4_TO_AMPERE_SPEEDUP",
+    "VIT_CENTER_PATCH_GEOMETRIC_PX",
+    "VIT_CENTER_PATCH_RC",
+    "ClayEncodeResult",
+    "ClayMultiSensorEncoder",
+    "ClayRuntimeInfo",
+    "DualRingEmbedding",
+    "DualRingPoolingConfig",
+    "GeoNeMoHardwarePreference",
+    "S2BoaAudit",
+    "SensorKind",
+    "SensorProfile",
+    "SubPatchEmbeddings",
+    "TokenPoolingMode",
+    "UnsupportedGpuPrecisionError",
+    "apply_spatial_shift_placebo",
+    "assess_bf16_hardware",
+    "build_dual_ring_masks",
+    "build_subpatch_token_masks",
+    "compute_subpixel_grid_coords",
+    "cosine_distance_rows",
+    "detect_s2_processing_baseline",
+    "encode_latlon_sincos",
+    "encode_time_sincos",
+    "extract_subpatch_crops",
+    "harmonize_s2_boa_reflectance",
+    "needs_s2_boa_offset_subtraction",
+    "pool_dual_ring_tokens",
+    "pool_subpatch_tokens",
+    "resolve_sensor_profile",
+    "resolve_token_pooling_mode",
+    "upsample_subpatch_chips",
+]

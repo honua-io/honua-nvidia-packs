@@ -26,7 +26,7 @@
         "cancel_job",
         "publish_result"
       ],
-      "skillMdSha256": "99977cbdda4d4cb0e5ddc372a3ec3591a3dd3b2fad7171303b6a060fab18a25d",
+      "skillMdSha256": "e3ca5a2a62178920aa270d321a5a3ebb6b49996c25a758cc3c651d8c83e32f1f",
       "agentManifest": "geonemo-postfire-triage/agents/openai.yaml",
       "evals": {
         "scenario": "evals/geonemo-postfire-triage/scenario.json",

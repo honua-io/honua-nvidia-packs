@@ -1,0 +1,98 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.geoai.wildfire_multimodal_fusion",
+  "ogcProcessId": "honua.geoai.wildfire_multimodal_fusion",
+  "gpServerTaskName": "WildfireMultimodalFusion",
+  "skillName": "honua-wildfire-multimodal-fusion",
+  "title": "Multi-Modal Wildfire Structure & Burn Severity Fusion (NAIP Clay + S2 + SAR + 3DEP)",
+  "category": "imagery.geoai",
+  "description": "Fuses 0.6 m 4-band NAIP Clay v1.5 foundation-model embeddings with 10 m Sentinel-2 PB04+-harmonized SWIR burn indices & 4x sub-patch Clay v1.5 spatial tokens (ctr1 + ring3, true gsd=10.0), 10 m Sentinel-1 C-band SAR backscatter deltas, and 10 m USGS 3DEP terrain under strict 1 km spatial-block 5-fold cross-validation against structure damage labels and official burn perimeters.",
+  "runtimeProfile": "gpu-nvidia",
+  "hardwarePreference": {
+    "preferredPrecision": "bf16",
+    "requireNativeBf16": true,
+    "minComputeCapability": "8.0",
+    "preferredGpuFamilies": ["NVIDIA A10G", "NVIDIA L4", "NVIDIA A100", "NVIDIA H100"],
+    "preferredInstanceTypes": ["g5.xlarge", "g5.2xlarge", "g6.xlarge", "g6.2xlarge"],
+    "avoidGpuFamilies": ["NVIDIA T4"],
+    "t4SpeedupFactor": 21.6,
+    "notes": "Native BF16 + FlashAttention-2 on Ampere/Ada (A10G/L4) runs 4x sub-patch GeoNeMo Clay v1.5 at ~63.9 chips/s vs 2.96 chips/s on Turing T4 (21.6x faster)."
+  },
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.gpu_queue_arn",
+  "entrypoint": "packs.wildfire_multimodal_fusion.tool:execute",
+  "resources": {
+    "gpuCount": 1,
+    "vcpus": 8,
+    "memoryMib": 28672,
+    "shmMib": 8192,
+    "timeoutSeconds": 1800
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 1000,
+    "maxStructures": 10000,
+    "maxEstimatedTiles": 512,
+    "tileSizePx": 256,
+    "naipGsdM": 0.6,
+    "sentinelGsdM": 10.0,
+    "maxTimeoutSeconds": 1800,
+    "fixedGpuCount": 1,
+    "maxRetryAttempts": 2,
+    "fixedStartupOverheadSeconds": 180,
+    "allowedStacHosts": [
+      "planetarycomputer.microsoft.com",
+      "earth-search.aws.element84.com",
+      "sentinel-cogs.s3.us-west-2.amazonaws.com",
+      "naipeuwest.blob.core.windows.net",
+      "sentinel1euwest.blob.core.windows.net",
+      "sentinel1euwestrtc.blob.core.windows.net",
+      "sentinel2l2a01.blob.core.windows.net",
+      "ai4edataeuwest.blob.core.windows.net",
+      "usgseuropewest.blob.core.windows.net",
+      "usgslidareuwest.blob.core.windows.net",
+      "landsateuwest.blob.core.windows.net"
+    ]
+  },
+  "weights": {
+    "strategy": "broker-fetch",
+    "localDir": "/work/models",
+    "modelId": "clay-v1.5-multimodal",
+    "artifactId": "clay-v1.5.ckpt",
+    "sha256": "sha256:21432069250b9b3f9a65ffd0071c5ad56b793247285ab0604edf7f531d4798d0"
+  },
+  "parameters": [
+    { "name": "structures_path", "type": "file_ref", "required": true },
+    { "name": "stac_manifest_path", "type": "file_ref", "required": false },
+    { "name": "dem_path", "type": "file_ref", "required": false },
+    { "name": "perimeter_path", "type": "file_ref", "required": false },
+    { "name": "mtbs_severity_path", "type": "file_ref", "required": false },
+    { "name": "aoi_bounds_wgs84", "type": "array", "required": false },
+    { "name": "wui_ortho_bounds_wgs84", "type": "array", "required": false },
+    { "name": "wui_ortho_size_px", "type": "integer", "default": 3072, "min": 512, "max": 4096 },
+    { "name": "seed", "type": "integer", "default": 42 },
+    { "name": "n_bootstrap", "type": "integer", "default": 1000, "min": 100, "max": 5000 },
+    { "name": "naip_pca_components", "type": "integer", "default": 32, "min": 4, "max": 64 },
+    { "name": "s2_pca_components", "type": "integer", "default": 16, "min": 4, "max": 64 },
+    { "name": "subpatch_upsample_factor", "type": "integer", "default": 4, "allowedValues": [1, 2, 4] },
+    {
+      "name": "token_pooling",
+      "type": "string",
+      "default": "ctr1_plus_ring",
+      "allowedValues": ["ctr1_plus_ring", "ctr1", "ctr1_minus_ring", "ring3", "ctr2x2", "cls"]
+    },
+    { "name": "placebo_shift_m", "type": "number", "default": 0.0, "min": 0.0, "max": 500.0 },
+    { "name": "require_native_bf16", "type": "boolean", "default": true }
+  ],
+  "outputs": [
+    { "name": "ablation_scorecard.json", "kind": "Report", "format": "Json" },
+    { "name": "h5_prefire_hindcast_scorecard.json", "kind": "Report", "format": "Json" },
+    { "name": "czu_fused_structures.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "czu_fused_burn_severity.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "boulder_creek_naip_pre.jpg", "kind": "File", "format": "Jpeg" },
+    { "name": "boulder_creek_naip_post.jpg", "kind": "File", "format": "Jpeg" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}
