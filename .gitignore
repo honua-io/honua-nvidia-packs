@@ -15,4 +15,6 @@ poc/lahaina_2023/out/
 poc/lahaina_2023/out_*/
 poc/lahaina_2023/runs/
 poc/lahaina_2023/cache/
+poc/czu_2020/cache/
+poc/czu_2020/out/
 .env

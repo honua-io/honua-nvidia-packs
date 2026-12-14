@@ -1,0 +1,70 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.geoai.fuel_moisture_fusion",
+  "ogcProcessId": "honua.geoai.fuel_moisture_fusion",
+  "gpServerTaskName": "FuelMoistureFusion",
+  "skillName": "honua-fuel-moisture-fusion",
+  "title": "Physics + Satellite 10 m Fuel Moisture Fusion (SJSU WIRC DFMC + Sentinel-2/1 + 3DEP)",
+  "category": "wildfire.fuel_moisture",
+  "description": "Ingests SJSU WIRC's 2 km RAWS-assimilated Dead Fuel Moisture Content NetCDF (fmrp_2020_08.nc, CC BY 4.0, DOI 10.31979/data.fg9p-zqbx), evaluates standalone 10 m Sentinel-2 optical curing (NDMI, NDVI, NBR, GVMI) stratified by closed coastal conifer canopy vs. open chaparral/grass, and performs mean-preserving residual downscaling with 10 m Sentinel-2, Sentinel-1 SAR VH/VV, and USGS 3DEP terrain modifiers (strict |delta_mean| < 1e-4 per 2 km WIRC cell).",
+  "runtimeProfile": "cpu",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.cpu_queue_arn",
+  "entrypoint": "packs.fuel_moisture_fusion.tool:execute",
+  "resources": {
+    "gpuCount": 0,
+    "vcpus": 4,
+    "memoryMib": 8192,
+    "shmMib": 1024,
+    "timeoutSeconds": 900
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 5000,
+    "maxEstimatedTiles": 128,
+    "tileSizePx": 512,
+    "pixelResolutionM": 10,
+    "maxTimeoutSeconds": 900,
+    "fixedGpuCount": 0,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.5,
+    "fixedStartupOverheadSeconds": 30,
+    "requiredStacItemCount": 0
+  },
+  "allowedOutboundHosts": [
+    "planetarycomputer.microsoft.com",
+    "earth-search.aws.element84.com",
+    "sentinel-cogs.s3.us-west-2.amazonaws.com",
+    "sentinel2l2a01.blob.core.windows.net",
+    "sentinel1euwest.blob.core.windows.net",
+    "sentinel1euwestrtc.blob.core.windows.net",
+    "ai4edataeuwest.blob.core.windows.net"
+  ],
+  "parameters": [
+    { "name": "wirc_dfmc_path", "type": "string", "default": null, "required": false },
+    { "name": "wirc_coords_path", "type": "string", "default": null, "required": false },
+    { "name": "dem_path", "type": "string", "default": null, "required": false },
+    { "name": "lidar_hag_path", "type": "string", "default": null, "required": false },
+    { "name": "landfire_path", "type": "string", "default": null, "required": false },
+    { "name": "raws_obs_path", "type": "string", "default": null, "required": false },
+    { "name": "gridmet_dir", "type": "string", "default": null, "required": false },
+    { "name": "stac_manifest_path", "type": "string", "default": null, "required": false },
+    { "name": "s2_bands_dir", "type": "string", "default": null, "required": false },
+    { "name": "s1_bands_dir", "type": "string", "default": null, "required": false },
+    { "name": "bbox", "type": "array", "default": [-122.35, 37.02, -122.02, 37.30], "required": false },
+    { "name": "target_resolution_m", "type": "number", "default": 10.0, "min": 10.0, "max": 100.0, "required": false },
+    { "name": "canopy_ndvi_threshold", "type": "number", "default": 0.65, "min": 0.3, "max": 0.9, "required": false },
+    { "name": "use_live_stac", "type": "boolean", "default": true, "required": false },
+    { "name": "seed", "type": "integer", "default": 42, "required": false }
+  ],
+  "outputs": [
+    { "name": "wirc_dfmc_2km.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "s2_optical_curing_10m.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "fused_fuel_moisture_10m.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "wirc_dfmc_timeseries.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "fuel_fusion_metrics.json", "kind": "Report", "format": "Json" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}

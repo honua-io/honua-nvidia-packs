@@ -1,0 +1,59 @@
+{
+  "schemaVersion": "honua.gp.pack.v1",
+  "processId": "honua.geoai.wrf_sfire_bridge",
+  "ogcProcessId": "honua.geoai.wrf_sfire_bridge",
+  "gpServerTaskName": "WrfSfireBridge",
+  "skillName": "honua-wrf-sfire-bridge",
+  "title": "WRF-SFIRE wrfout Operational GIS Exposure Bridge",
+  "category": "wildfire.physics_bridge",
+  "description": "Parses OpenWFM WRF-SFIRE wrfout NetCDF outputs (subgrid FXLAT/FXLONG with sr_x/sr_y stagger trimming, TIGN_G ground ignition arrival time, FGRNHFX ground heat flux, U10/V10 fire-coupled winds, FMC_G ground fuel moisture, and optional tr17_1 smoke tracer), polygonizes 1h/3h/6h/12h/24h arrival-time isochrones into WGS84 GeoParquet, writes governed heat-flux COGs, and executes automated structure and evacuation-corridor spatial exposure joins.",
+  "runtimeProfile": "cpu",
+  "executionKind": "Job",
+  "supportedExecutionModes": ["Async"],
+  "supportedEntryPoints": ["Job", "Protocol", "Workflow"],
+  "configurationDependency": "batch.cpu_queue_arn",
+  "entrypoint": "packs.wrf_sfire_bridge.tool:execute",
+  "resources": {
+    "gpuCount": 0,
+    "vcpus": 2,
+    "memoryMib": 4096,
+    "shmMib": 1024,
+    "timeoutSeconds": 600
+  },
+  "admissionLimits": {
+    "maxAoiAreaKm2": 10000,
+    "maxEstimatedTiles": 64,
+    "tileSizePx": 512,
+    "pixelResolutionM": 50,
+    "maxTimeoutSeconds": 600,
+    "fixedGpuCount": 0,
+    "maxRetryAttempts": 2,
+    "estimatedSecondsPerTile": 0.25,
+    "fixedStartupOverheadSeconds": 30,
+    "requiredStacItemCount": 0
+  },
+  "allowedOutboundHosts": [
+    "raw.githubusercontent.com",
+    "github.com",
+    "openwfm.org"
+  ],
+  "parameters": [
+    { "name": "wrfout_path", "type": "string", "default": null, "required": false },
+    { "name": "feds_perimeters_path", "type": "string", "default": null, "required": false },
+    { "name": "structures_path", "type": "string", "default": null, "required": false },
+    { "name": "evac_roads_path", "type": "string", "default": null, "required": false },
+    { "name": "perimeter_path", "type": "string", "default": null, "required": false },
+    { "name": "dem_path", "type": "string", "default": null, "required": false },
+    { "name": "isochrone_hours", "type": "array", "default": [1, 3, 6, 12, 24], "required": false },
+    { "name": "grid_resolution_m", "type": "number", "default": 50.0, "min": 10.0, "max": 500.0, "required": false },
+    { "name": "allow_synthetic_benchmark", "type": "boolean", "default": true, "required": false },
+    { "name": "seed", "type": "integer", "default": 42, "required": false }
+  ],
+  "outputs": [
+    { "name": "wrf_sfire_isochrones.parquet", "kind": "FeatureLayer", "format": "GeoParquet" },
+    { "name": "wrf_sfire_heat_flux.tif", "kind": "Raster", "format": "CloudOptimizedGeoTiff" },
+    { "name": "wrf_sfire_exposure_summary.json", "kind": "Report", "format": "Json" },
+    { "name": "provenance.json", "kind": "Report", "format": "Json" },
+    { "name": "trace.json", "kind": "File", "format": "Json" }
+  ]
+}
