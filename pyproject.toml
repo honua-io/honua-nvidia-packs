@@ -1,0 +1,67 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "honua-nvidia-packs"
+version = "0.3.0"
+description = "Compute adapters that run NVIDIA models and hand output files to honua-fire."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+authors = [
+    { name = "Mike McDougall", email = "mike@honua.io" },
+]
+dependencies = [
+    "honua-fire",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3",
+    "ruff>=0.6",
+    "mypy>=1.11",
+]
+
+[tool.uv.sources]
+honua-fire = { path = "../honua-fire", editable = false }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/honua_nvidia"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-statements = 60
+
+[tool.ruff.lint.isort]
+known-first-party = ["honua_nvidia"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/standard/surface.py" = ["E501"]
+"tests/standard/test_server_contract.py" = ["E501"]
+
+[tool.ruff.format]
+exclude = [
+    "tests/standard/surface.py",
+    "tests/standard/test_server_contract.py",
+]
+
+[tool.mypy]
+strict = true
+files = ["src/honua_nvidia"]
+
+[[tool.mypy.overrides]]
+module = ["honua_sdk", "honua_sdk.*"]
+ignore_missing_imports = true
