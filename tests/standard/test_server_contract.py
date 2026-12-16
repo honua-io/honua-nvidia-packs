@@ -19,14 +19,18 @@ import surface  # noqa: E402
 
 REPO = HERE.parents[1]
 SCOPE = tomllib.loads((HERE / "scope.toml").read_text(encoding="utf-8"))
-SNAPSHOT = json.loads((HERE / "server_contract_snapshot.json").read_text(encoding="utf-8"))["surface"]
+SNAPSHOT = json.loads((HERE / "server_contract_snapshot.json").read_text(encoding="utf-8"))[
+    "surface"
+]
 OURS = surface.surface((REPO / SCOPE["package_root"] / "contract.py").read_text(encoding="utf-8"))
 
 
 def test_every_server_class_is_offered_unchanged() -> None:
     missing = sorted(set(SNAPSHOT) - set(OURS))
     assert not missing, f"classes of the server contract that this package lacks: {missing}"
-    differing = {name: (OURS[name], SNAPSHOT[name]) for name in SNAPSHOT if OURS[name] != SNAPSHOT[name]}
+    differing = {
+        name: (OURS[name], SNAPSHOT[name]) for name in SNAPSHOT if OURS[name] != SNAPSHOT[name]
+    }
     assert not differing, f"classes that differ from the server contract: {sorted(differing)}"
 
 

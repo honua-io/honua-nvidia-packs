@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 1 (stage 7a). This file belongs to the outside checker. Commit it unchanged.
+Version 2 (stage 7a). Text marked **(v2)** is new or changed since version 1. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. Stage 7a builds the frame and one module, the job contract. The Earth-2
@@ -19,11 +19,13 @@ tests/test_*.py                   your tests
 
 Nothing else is tracked. Everything that was in the repository before is kept at the tag `archive-2026-12-14-czu`.
 
-`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python 3.12 or later, licence Apache-2.0,
+`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python 3.11 or later as in `honua-fire` **(v2)**, licence Apache-2.0,
 build backend hatchling, the wheel holds the package `honua_nvidia`. The only runtime dependency is `honua-fire`,
 taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
 `pytest`, `ruff` and `mypy`. There is no script entry. The ruff and mypy settings are those of `honua-fire`
-(`mypy` strict on `src/honua_nvidia`).
+(`mypy` strict on `src/honua_nvidia`). **(v2)** The lock file is made for Linux only, the one platform these adapters
+run on: `[tool.uv]` holds `environments = ["sys_platform == 'linux'"]`. No ruff rule is switched off for a file and no
+file is left out of formatting: the files of the standard now keep the line length themselves.
 
 ## contract.py (the job contract; tag JOB)
 
@@ -67,7 +69,10 @@ in the server's form (`[tool] INFO  ...`, `[tool] WARN  ...`), the progress repo
 percentage clamped to 0 to 100, and the cancellation token is fresh. It refuses, with `ValueError`: a `workdir` that
 is not an existing folder; an input whose path is not an existing file; `params` or `inputs` that is not a mapping;
 and a `max_total_bytes` that is not a positive `int` (a `bool` is refused). There is no default cap: the caller states
-it. The mappings are copied, so a later change of the caller's dictionaries does not reach the context.
+it. The mappings are copied, so a later change of the caller's dictionaries does not reach the context. **(v2)** The
+copies are plain dictionaries, one level deep; an input given as a string or another path-like value becomes a `Path`,
+and any other value is refused. `OutputSink` itself keeps the server's test of its cap to the letter. The module has no
+`from __future__ import annotations`, so that the three quoted annotations stay as the server writes them.
 
 This module has no network code, reads no environment variable, stages no input and uploads nothing: on the server
 the harness does that, and outside it the caller hands over local files.
