@@ -291,3 +291,39 @@ def test_local_context_has_no_default_output_cap(tmp_path: Path) -> None:
     """JOB: local_context requires max_total_bytes as a keyword argument without a default."""
     with pytest.raises(TypeError):
         local_context({}, {}, tmp_path)  # type: ignore[call-arg]
+
+
+def test_one_byte_cap_is_accepted_by_output_sink_and_local_context(tmp_path: Path) -> None:
+    """JOB: OutputSink and local_context accept a cap of exactly one byte."""
+    one_byte = tmp_path / "one.bin"
+    one_byte.write_bytes(b"x")
+    two_bytes = tmp_path / "two.bin"
+    two_bytes.write_bytes(b"xy")
+
+    sink = OutputSink(max_total_bytes=1)
+    assert sink.max_total_bytes == 1
+    art = sink.add_artifact("one.bin", one_byte)
+    assert art.size_bytes == 1
+    assert sink.total_bytes == 1
+
+    ctx = local_context({}, {}, tmp_path, max_total_bytes=1)
+    assert ctx.output.max_total_bytes == 1
+    ctx_art = ctx.output.add_artifact("one.bin", one_byte)
+    assert ctx_art.size_bytes == 1
+    assert ctx.output.total_bytes == 1
+    with pytest.raises(OutputSizeExceeded):
+        ctx.output.add_artifact("two.bin", two_bytes)
+
+
+@pytest.mark.parametrize("bad_workdir", [None, 123, 4.5, ["dir"], {"path": "/tmp"}])
+def test_local_context_refuses_non_pathlike_workdir(bad_workdir: Any) -> None:
+    """JOB: local_context refuses workdir values that are not str or os.PathLike."""
+    with pytest.raises(ValueError):
+        local_context({}, {}, bad_workdir, max_total_bytes=64)
+
+
+@pytest.mark.parametrize("bad_input", [None, 123, 4.5, ["a.nc"], {"path": "a.nc"}])
+def test_local_context_refuses_non_pathlike_input_values(tmp_path: Path, bad_input: Any) -> None:
+    """JOB: local_context refuses input values that are not str or os.PathLike."""
+    with pytest.raises(ValueError):
+        local_context({}, {"dem": bad_input}, tmp_path, max_total_bytes=64)
