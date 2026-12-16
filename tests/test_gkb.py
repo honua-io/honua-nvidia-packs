@@ -417,8 +417,8 @@ def test_extension_matches_schema_required_keys_and_values(tmp_path: Path) -> No
         assert fm["extensions"][CLAIM_NAMESPACE] == ext
 
 
-def test_claim_extension_refuses_bad_types_problems_and_missing_level(tmp_path: Path) -> None:
-    """GKB: claim_extension refuses invalid types, problem receipts, or missing levels."""
+def test_claim_extension_refuses_bad_types_problems_and_non_l2_levels(tmp_path: Path) -> None:
+    """GKB: claim_extension refuses invalid types, problem receipts, missing or L1 levels."""
     _, claim, receipt = _make_demo_bundle(tmp_path / "clean", "clean")
 
     with pytest.raises(ValueError):
@@ -435,8 +435,47 @@ def test_claim_extension_refuses_bad_types_problems_and_missing_level(tmp_path: 
         claim_extension(claim, no_level)
 
     l1_receipt = receipt.model_copy(update={"level": Level.L1_INTACT})
-    ext_l1 = claim_extension(claim, l1_receipt)
-    assert ext_l1["evidence_level"] == "L1_INTACT"
+    with pytest.raises(ValueError):
+        claim_extension(claim, l1_receipt)
+
+
+def test_claim_extension_refuses_other_bundle_l1_and_each_mismatched_field(
+    tmp_path: Path,
+) -> None:
+    """GKB: claim_extension refuses another bundle's receipt, L1 receipt, or any field mismatch."""
+    _, clean_claim, clean_receipt = _make_demo_bundle(tmp_path / "clean", "clean")
+    _, leak_claim, leak_receipt = _make_demo_bundle(tmp_path / "leak", "leak")
+    _, l1_claim, l1_receipt = _make_demo_bundle(tmp_path / "l1", "clean", include_truth=False)
+    assert l1_receipt.level == Level.L1_INTACT
+    assert not l1_receipt.problems
+
+    # Claim of one bundle paired with the receipt of another bundle.
+    with pytest.raises(ValueError):
+        claim_extension(clean_claim, leak_receipt)
+    with pytest.raises(ValueError):
+        claim_extension(leak_claim, clean_receipt)
+
+    # Real L1_INTACT receipt (without problems) is refused.
+    with pytest.raises(ValueError):
+        claim_extension(l1_claim, l1_receipt)
+    with pytest.raises(ValueError):
+        claim_extension(clean_claim, l1_receipt)
+
+    # Each of run_id, contract_digest, and verdict changed alone on the matching L2 receipt.
+    other_verdict = (
+        Verdict.INFERIOR if clean_claim.verdict != Verdict.INFERIOR else Verdict.SUPERIOR
+    )
+    for update in (
+        {"run_id": f"{clean_claim.run_id}-different"},
+        {"run_id": None},
+        {"contract_digest": "0" * 64},
+        {"contract_digest": None},
+        {"verdict": other_verdict},
+        {"verdict": None},
+    ):
+        mismatched = clean_receipt.model_copy(update=update)
+        with pytest.raises(ValueError):
+            claim_extension(clean_claim, mismatched)
 
 
 def test_created_at_converts_other_timezones_to_utc(tmp_path: Path) -> None:

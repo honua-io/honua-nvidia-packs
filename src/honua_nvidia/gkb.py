@@ -88,8 +88,14 @@ def claim_extension(claim: claims.Claim, receipt: _bundle.Receipt) -> dict[str, 
         raise ValueError("receipt must be a Receipt.")
     if receipt.problems:
         raise ValueError("receipt has problems.")
-    if receipt.level is None:
-        raise ValueError("receipt has no evidence level.")
+    if receipt.level is not _bundle.Level.L2_RECOMPUTED:
+        raise ValueError("receipt evidence level must be L2_RECOMPUTED.")
+    if receipt.run_id != claim.run_id:
+        raise ValueError("receipt run_id does not match claim.")
+    if receipt.contract_digest != claim.contract_digest:
+        raise ValueError("receipt contract_digest does not match claim.")
+    if receipt.verdict != claim.verdict:
+        raise ValueError("receipt verdict does not match claim.")
     return {
         "claim_schema": claim.schema_version,
         "contract_digest": claim.contract_digest,
