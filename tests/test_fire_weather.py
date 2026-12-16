@@ -1,11 +1,13 @@
 """PACK tests for honua_nvidia.fire_weather."""
 
 import hashlib
+import io
 import json
 import sys
 import tarfile
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -27,12 +29,13 @@ from honua_fire.contract import (
     SplitKind,
     Timing,
     TimingMode,
+    canonical_json,
     cluster_digest,
 )
 from honua_fire.fit import check_fit
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import default_policy, file_sha256
-from honua_fire.predictions import read_predictions
+from honua_fire.predictions import make_predictions, read_predictions, write_predictions
 from honua_fire.run import load_run_plan, load_run_record
 from honua_fire.sources import load_source_cards
 
@@ -50,6 +53,7 @@ from honua_nvidia.fire_weather import (
     execute,
     parse_request,
     run,
+    verify_rerun,
 )
 
 VALID_WEIGHTS_SHA = "a" * 64
@@ -129,6 +133,7 @@ class _FakeEngine:
         device: str = "cuda",
         override_init: datetime | None = None,
         error: Exception | None = None,
+        t2m_offset: dict[tuple[int, int, int], float] | None = None,
     ) -> None:
         self.calls: list[tuple[datetime, int, int]] = []
         self._leads = leads
@@ -139,6 +144,7 @@ class _FakeEngine:
         self._device = device
         self._override_init = override_init
         self._error = error
+        self._t2m_offset = t2m_offset or {}
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
         self.calls.append((init_at, nsteps, seed))
@@ -154,6 +160,8 @@ class _FakeEngine:
             include_wind=self._include_wind,
             nan_t2m=self._nan_t2m,
         )
+        for (lead_idx, lat_idx, lon_idx), delta in self._t2m_offset.items():
+            ds["t2m"].values[0, lead_idx, lat_idx, lon_idx] += delta
         return Forecast(data=ds, input_digest=self._input_digest, device=self._device)
 
 
@@ -278,11 +286,15 @@ def test_run_t2m_writes_valid_honua_fire_artifacts_and_passes_fit(tmp_path: Path
     assert result.status == GpStatus.SUCCEEDED
     assert result.message is not None and "4" in result.message
     assert engine.calls == [(datetime(2026, 7, 1, 0, 0, tzinfo=UTC), 4, 7)]
+    assert ARTIFACTS == ("predictions.parquet", "plan.json", "record.json", "request.json")
     assert [a.name for a in ctx.output.artifacts] == list(ARTIFACTS)
 
     preds = read_predictions(tmp_path / "predictions.parquet")
     plan = load_run_plan(tmp_path / "plan.json")
     record = load_run_record(tmp_path / "record.json")
+    req_raw = (tmp_path / "request.json").read_text(encoding="utf-8")
+    assert req_raw == canonical_json(_request_doc()) + "\n"
+    assert parse_request({"request": req_raw}) == parse_request(_params())
 
     assert preds.units == "K"
     assert preds.synthetic is False
@@ -487,17 +499,311 @@ def test_execute_fails_cleanly_without_weights_input(tmp_path: Path) -> None:
 
 
 def test_execute_fails_cleanly_on_non_tar_weights_file(tmp_path: Path) -> None:
-    """PACK: execute fails cleanly on a non-tar model_weights file without importing torch."""
+    """PACK: execute returns GpResult.failed on a non-tar weights file without importing torch."""
     weights = tmp_path / "not_a_tar.bin"
     weights.write_bytes(b"not a tar archive")
     workdir = tmp_path / "work"
     workdir.mkdir()
     ctx = local_context(_params(), {WEIGHTS_INPUT: weights}, workdir, max_total_bytes=10_000_000)
 
-    with pytest.raises(tarfile.ReadError):
-        execute(ctx)
+    result = execute(ctx)
 
+    assert not result.ok
+    assert result.status == GpStatus.FAILED
+    assert result.message
     assert "torch" not in sys.modules
     assert "earth2studio" not in sys.modules
     assert ctx.output.artifacts == ()
     assert list(workdir.iterdir()) == []
+
+
+def test_execute_fails_cleanly_on_symlink_weights_archive(tmp_path: Path) -> None:
+    """PACK: execute fails cleanly via archive_digest when weights tar holds a symlink."""
+    weights = tmp_path / "sym.tar"
+    with tarfile.open(weights, "w") as archive:
+        info = tarfile.TarInfo(name="weights.bin")
+        info.size = 4
+        archive.addfile(info, io.BytesIO(b"data"))
+        link = tarfile.TarInfo(name="evil")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "weights.bin"
+        archive.addfile(link)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    ctx = local_context(_params(), {WEIGHTS_INPUT: weights}, workdir, max_total_bytes=10_000_000)
+
+    result = execute(ctx)
+
+    assert not result.ok
+    assert result.status == GpStatus.FAILED
+    assert result.message
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+    assert list(workdir.iterdir()) == []
+
+
+def test_run_refuses_non_forecast_engine_result(tmp_path: Path) -> None:
+    """PACK: run refuses an engine return value that is not a Forecast or lacks an xr.Dataset."""
+    ds = _grid_dataset(datetime(2026, 7, 1, 0, 0, tzinfo=UTC), [0, 6, 12, 18, 24])
+
+    class _DuckEngine:
+        def __init__(self, payload: Any) -> None:
+            self._payload = payload
+
+        def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Any:
+            return self._payload
+
+    duck = SimpleNamespace(data=ds, input_digest=VALID_INPUT_DIGEST, device="cuda")
+    ctx_a = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
+    res_a = run(ctx_a, _DuckEngine(duck), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+    assert not res_a.ok
+    assert res_a.status == GpStatus.FAILED
+    assert res_a.message
+    assert list(tmp_path.iterdir()) == []
+    assert ctx_a.output.artifacts == ()
+
+    bad_data: Any = "not-a-dataset"
+    bad_fc = Forecast(data=bad_data, input_digest=VALID_INPUT_DIGEST, device="cuda")
+    ctx_b = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
+    res_b = run(
+        ctx_b, _DuckEngine(bad_fc), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_b.ok
+    assert res_b.status == GpStatus.FAILED
+    assert res_b.message
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_run_uses_exception_name_when_value_error_has_empty_message(tmp_path: Path) -> None:
+    """PACK: run returns a non-empty GpResult.failed message when a ValueError has empty text."""
+    ctx = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
+    engine = _FakeEngine(error=ValueError())
+
+    result = run(ctx, engine, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+
+    assert not result.ok
+    assert result.status == GpStatus.FAILED
+    assert result.message == "ValueError"
+    assert list(tmp_path.iterdir()) == []
+    assert ctx.output.artifacts == ()
+
+
+def _seed_original_run(orig_dir: Path, **param_overrides: Any) -> None:
+    orig_dir.mkdir(exist_ok=True)
+    ctx = local_context(_params(**param_overrides), {}, orig_dir, max_total_bytes=10_000_000)
+    res = run(ctx, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+    assert res.ok
+
+
+def test_verify_rerun_reproduces_original_run(tmp_path: Path) -> None:
+    """PACK: verify_rerun reproduces predictions from stored request under a later clock."""
+    orig_dir, rerun_dir = tmp_path / "orig", tmp_path / "rerun"
+    _seed_original_run(orig_dir)
+    rerun_dir.mkdir()
+    ctx = local_context({"request": "ignored"}, {}, rerun_dir, max_total_bytes=10_000_000)
+    later = FIXED_NOW + timedelta(hours=3)
+    engine = _FakeEngine()
+
+    result = verify_rerun(
+        orig_dir, ctx, engine, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: later
+    )
+
+    assert result.ok
+    assert result.status == GpStatus.SUCCEEDED
+    assert result.message is not None
+    assert "reproduced" in result.message
+    assert "4" in result.message
+    assert len(engine.calls) == 1
+    assert [a.name for a in ctx.output.artifacts] == list(ARTIFACTS)
+
+
+def test_verify_rerun_reports_changed_predictions_with_zero_tolerance(tmp_path: Path) -> None:
+    """PACK: verify_rerun reports differing unit count and max abs diff with zero tolerance."""
+    orig_dir = tmp_path / "orig"
+    _seed_original_run(orig_dir)
+
+    rerun_a = tmp_path / "rerun_a"
+    rerun_a.mkdir()
+    ctx_a = local_context({}, {}, rerun_a, max_total_bytes=10_000_000)
+    # stn_a is (lat=37.25 -> idx 1, lon=237.75 -> idx 1); leads idx 2 (12h) and idx 4 (24h).
+    eng_a = _FakeEngine(t2m_offset={(2, 1, 1): 0.125, (4, 1, 1): -0.5})
+    res_a = verify_rerun(
+        orig_dir, ctx_a, eng_a, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_a.ok
+    assert res_a.status == GpStatus.FAILED
+    assert res_a.message is not None
+    assert "predictions differ" in res_a.message
+    assert "2" in res_a.message
+    assert format(0.5, ".6g") in res_a.message
+
+    rerun_b = tmp_path / "rerun_b"
+    rerun_b.mkdir()
+    ctx_b = local_context({}, {}, rerun_b, max_total_bytes=10_000_000)
+    tiny = 1e-12
+    eng_b = _FakeEngine(t2m_offset={(2, 1, 1): tiny})
+    res_b = verify_rerun(
+        orig_dir, ctx_b, eng_b, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    expected_diff = abs((290.0 + 12.0 + tiny) - (290.0 + 12.0))
+    assert not res_b.ok
+    assert res_b.message is not None
+    assert "predictions differ" in res_b.message
+    assert "1" in res_b.message
+    assert format(expected_diff, ".6g") in res_b.message
+
+
+def test_verify_rerun_reports_different_unit_set(tmp_path: Path) -> None:
+    """PACK: verify_rerun fails and states when original and rerun unit sets differ."""
+    orig_dir, rerun_dir = tmp_path / "orig", tmp_path / "rerun"
+    _seed_original_run(orig_dir)
+    orig_preds = read_predictions(orig_dir / "predictions.parquet")
+    data = orig_preds.table.to_pydict()
+    trimmed = {k: v[:-1] for k, v in data.items()}
+    shorter = make_predictions(
+        trimmed, units=orig_preds.units, synthetic=orig_preds.synthetic, run_id=orig_preds.run_id
+    )
+    write_predictions(shorter, orig_dir / "predictions.parquet")
+
+    rerun_dir.mkdir()
+    ctx = local_context({"request": "ignored"}, {}, rerun_dir, max_total_bytes=10_000_000)
+    result = verify_rerun(
+        orig_dir, ctx, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not result.ok
+    assert result.message is not None
+    assert "predictions differ" in result.message
+    assert "unit" in result.message and "set" in result.message
+
+
+def test_verify_rerun_refuses_different_weights_and_code_without_calling_engine(
+    tmp_path: Path,
+) -> None:
+    """PACK: verify_rerun refuses mismatched weights or code_digest before calling the engine."""
+    orig_dir, rerun_a, rerun_b = tmp_path / "orig", tmp_path / "rerun_a", tmp_path / "rerun_b"
+    _seed_original_run(orig_dir)
+    rerun_a.mkdir()
+    rerun_b.mkdir()
+
+    eng_w = _FakeEngine()
+    ctx_w = local_context({}, {}, rerun_a, max_total_bytes=10_000_000)
+    res_w = verify_rerun(orig_dir, ctx_w, eng_w, weights_sha256="c" * 64, clock=lambda: FIXED_NOW)
+    assert not res_w.ok
+    assert res_w.message is not None and "weights differ" in res_w.message
+    assert eng_w.calls == []
+    assert list(rerun_a.iterdir()) == []
+
+    rec_path = orig_dir / "record.json"
+    rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec_doc["code_digest"] = "d" * 64
+    rec_path.write_text(canonical_json(rec_doc) + "\n", encoding="utf-8")
+
+    eng_c = _FakeEngine()
+    ctx_c = local_context({}, {}, rerun_b, max_total_bytes=10_000_000)
+    res_c = verify_rerun(
+        orig_dir, ctx_c, eng_c, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_c.ok
+    assert res_c.message is not None and "code differs" in res_c.message
+    assert eng_c.calls == []
+    assert list(rerun_b.iterdir()) == []
+
+
+def test_verify_rerun_refuses_same_workdir_as_original(tmp_path: Path) -> None:
+    """PACK: verify_rerun raises ValueError when context.workdir is original or links to it."""
+    orig_dir = tmp_path / "orig"
+    _seed_original_run(orig_dir)
+    ctx_same = local_context({}, {}, orig_dir, max_total_bytes=10_000_000)
+    eng = _FakeEngine()
+
+    with pytest.raises(ValueError):
+        verify_rerun(
+            orig_dir, ctx_same, eng, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+        )
+    assert eng.calls == []
+
+    alias = tmp_path / "orig_link"
+    alias.symlink_to(orig_dir)
+    ctx_link = local_context({}, {}, alias, max_total_bytes=10_000_000)
+    with pytest.raises(ValueError):
+        verify_rerun(
+            orig_dir, ctx_link, eng, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+        )
+    assert eng.calls == []
+
+
+@pytest.mark.parametrize("missing_file", ["request.json", "record.json", "predictions.parquet"])
+def test_verify_rerun_fails_on_missing_or_corrupt_original_files(
+    tmp_path: Path, missing_file: str
+) -> None:
+    """PACK: verify_rerun returns GpResult.failed when original artifacts are missing or bad."""
+    orig_dir, rerun_dir = tmp_path / "orig", tmp_path / "rerun"
+    _seed_original_run(orig_dir)
+    (orig_dir / missing_file).unlink()
+    rerun_dir.mkdir()
+    ctx = local_context({"request": "ignored"}, {}, rerun_dir, max_total_bytes=10_000_000)
+    eng = _FakeEngine()
+
+    res = verify_rerun(
+        orig_dir, ctx, eng, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res.ok
+    assert res.status == GpStatus.FAILED
+    assert res.message
+    if missing_file in {"request.json", "record.json"}:
+        assert eng.calls == []
+
+    orig_bad, rerun_bad = tmp_path / "orig_bad", tmp_path / "rerun_bad"
+    _seed_original_run(orig_bad)
+    (orig_bad / "record.json").write_text("{not valid json", encoding="utf-8")
+    rerun_bad.mkdir()
+    ctx_bad = local_context({}, {}, rerun_bad, max_total_bytes=10_000_000)
+    eng_bad = _FakeEngine()
+    res_bad = verify_rerun(
+        orig_bad, ctx_bad, eng_bad, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_bad.ok
+    assert eng_bad.calls == []
+
+    orig_corrupt, rerun_corrupt = tmp_path / "orig_corrupt", tmp_path / "rerun_corrupt"
+    _seed_original_run(orig_corrupt)
+    (orig_corrupt / "predictions.parquet").write_bytes(b"not parquet")
+    rerun_corrupt.mkdir()
+    ctx_corrupt = local_context({}, {}, rerun_corrupt, max_total_bytes=10_000_000)
+    res_corrupt = verify_rerun(
+        orig_corrupt,
+        ctx_corrupt,
+        _FakeEngine(),
+        weights_sha256=VALID_WEIGHTS_SHA,
+        clock=lambda: FIXED_NOW,
+    )
+    assert not res_corrupt.ok
+    assert res_corrupt.message
+
+
+def test_verify_rerun_returns_run_failure_and_propagates_cancellation(tmp_path: Path) -> None:
+    """PACK: verify_rerun returns a failed run result as is and lets JobCancelled pass through."""
+    orig_dir, rerun_a, rerun_b = tmp_path / "orig", tmp_path / "rerun_a", tmp_path / "rerun_b"
+    _seed_original_run(orig_dir)
+    rerun_a.mkdir()
+    rerun_b.mkdir()
+
+    ctx_a = local_context({}, {}, rerun_a, max_total_bytes=10_000_000)
+    res_a = verify_rerun(
+        orig_dir,
+        ctx_a,
+        _FakeEngine(error=ValueError("rerun boom")),
+        weights_sha256=VALID_WEIGHTS_SHA,
+        clock=lambda: FIXED_NOW,
+    )
+    assert not res_a.ok
+    assert res_a.message == "rerun boom"
+
+    ctx_b = local_context({}, {}, rerun_b, max_total_bytes=10_000_000)
+    ctx_b.cancellation.cancel()
+    eng_b = _FakeEngine()
+    with pytest.raises(JobCancelled):
+        verify_rerun(
+            orig_dir, ctx_b, eng_b, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+        )
+    assert eng_b.calls == []

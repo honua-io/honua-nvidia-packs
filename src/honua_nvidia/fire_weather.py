@@ -3,14 +3,14 @@
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
 import xarray as xr
 from honua_fire import contract, policy, predictions
-from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord
+from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord, load_run_record
 
 from honua_nvidia import __version__, earth2
 from honua_nvidia.contract import GpContext, GpResult
@@ -30,6 +30,7 @@ __all__ = [
     "parse_request",
     "run",
     "execute",
+    "verify_rerun",
 ]
 
 REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
@@ -38,7 +39,7 @@ SOURCE = "era5"
 STEP_HOURS = 6
 MODEL_VARIABLES: dict[str, tuple[str, ...]] = {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
 UNITS: dict[str, str] = {"t2m": "K", "ws10m": "m s-1"}
-ARTIFACTS = ("predictions.parquet", "plan.json", "record.json")
+ARTIFACTS = ("predictions.parquet", "plan.json", "record.json", "request.json")
 WEIGHTS_INPUT = "model_weights"
 
 _REQ_HEAD = "schema run_id arm namespace variable init_at lead_hours stations clusters"
@@ -76,6 +77,10 @@ class Engine(Protocol):
 def _check(ok: bool, msg: str) -> None:
     if not ok:
         raise ValueError(msg)
+
+
+def _fail(exc: BaseException) -> GpResult:
+    return GpResult.failed(str(exc) or type(exc).__name__)
 
 
 def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -125,8 +130,7 @@ def _parse_stations(value: object) -> tuple[earth2.Station, ...]:
     return out
 
 
-def parse_request(params: Mapping[str, object]) -> Request:
-    """Parse and check the JSON request string in params['request']."""
+def _parse_request_doc(params: Mapping[str, object]) -> tuple[Request, dict[str, object]]:
     raw = params.get("request") if isinstance(params, Mapping) else None
     if not isinstance(raw, str):
         raise ValueError("params must be a mapping holding a JSON string under 'request'.")
@@ -148,7 +152,12 @@ def parse_request(params: Mapping[str, object]) -> Request:
     init, leads = _parse_init_at(doc["init_at"]), _parse_lead_hours(doc["lead_hours"])
     st = _parse_stations(doc["stations"])
     delay, seed = _req_int0(doc["delay_hours"], "delay_hours"), _req_int0(doc["seed"], "seed")
-    return Request(run_id, arm, ns, var, init, leads, st, dict(clusters), delay, seed)
+    return Request(run_id, arm, ns, var, init, leads, st, dict(clusters), delay, seed), doc
+
+
+def parse_request(params: Mapping[str, object]) -> Request:
+    """Parse and check the JSON request string in params['request']."""
+    return _parse_request_doc(params)[0]
 
 
 def _call_clock(clock: Callable[[], datetime]) -> datetime:
@@ -160,8 +169,9 @@ def _call_clock(clock: Callable[[], datetime]) -> datetime:
 
 def _build_outputs(
     context: GpContext, engine: Engine, weights_sha256: str, clock: Callable[[], datetime]
-) -> tuple[predictions.PredictionSet, RunPlan, RunRecord]:
-    req = parse_request(context.params)
+) -> tuple[predictions.PredictionSet, RunPlan, RunRecord, str]:
+    req, raw_doc = _parse_request_doc(context.params)
+    req_text = contract.canonical_json(raw_doc) + "\n"
     context.cancellation.raise_if_cancelled()
     clean_weights = _req_hex64(weights_sha256, "weights_sha256")
     started = _call_clock(clock)
@@ -226,21 +236,22 @@ def _build_outputs(
         synthetic=False,
         cost=None,
     )
-    return preds, plan, record
+    return preds, plan, record, req_text
 
 
 def run(
     context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]
 ) -> GpResult:
-    """Run the fire-weather pack against engine and write and register its three artifacts."""
+    """Run the fire-weather pack against engine and write and register its four artifacts."""
     try:
-        preds, plan, record = _build_outputs(context, engine, weights_sha256, clock)
+        preds, plan, record, req_text = _build_outputs(context, engine, weights_sha256, clock)
     except ValueError as exc:
-        return GpResult.failed(str(exc) or type(exc).__name__)
+        return _fail(exc)
     predictions.write_predictions(preds, context.workdir / ARTIFACTS[0])
     for name, obj in ((ARTIFACTS[1], plan), (ARTIFACTS[2], record)):
         txt = contract.canonical_json(obj.model_dump(mode="json")) + "\n"
         (context.workdir / name).write_text(txt, encoding="utf-8")
+    (context.workdir / ARTIFACTS[3]).write_text(req_text, encoding="utf-8")
     for name in ARTIFACTS:
         context.output.add_artifact(name, context.workdir / name)
     context.progress.report(100, "complete")
@@ -252,7 +263,65 @@ def execute(context: GpContext) -> GpResult:
     weights = context.inputs.get(WEIGHTS_INPUT)
     if not isinstance(weights, Path) or not weights.is_file():
         return GpResult.failed(f"Missing or invalid input {WEIGHTS_INPUT!r}.")
-    from honua_nvidia.engine import load_engine
+    from honua_nvidia.engine import archive_digest, load_engine
 
-    sha, eng = policy.file_sha256(weights), load_engine(weights, context.workdir)
+    try:
+        sha = archive_digest(weights)
+    except ValueError as exc:
+        return _fail(exc)
+    eng = load_engine(weights, context.workdir)
     return run(context, eng, weights_sha256=sha, clock=lambda: datetime.now(UTC))
+
+
+def _compare_predictions(original: Path, rerun: Path) -> GpResult:
+    try:
+        orig = predictions.read_predictions(original / ARTIFACTS[0])
+        new = predictions.read_predictions(rerun / ARTIFACTS[0])
+    except (OSError, ValueError) as exc:
+        return _fail(exc)
+    orig_u = orig.table.column("unit_id").to_pylist()
+    new_u = new.table.column("unit_id").to_pylist()
+    if orig_u != new_u:
+        kind = "set" if set(orig_u) != set(new_u) or len(orig_u) != len(new_u) else "order"
+        return GpResult.failed(
+            f"predictions differ: unit {kind} differs ({len(orig_u)} vs {len(new_u)})."
+        )
+    pairs = zip(
+        orig.table.column("prediction").to_pylist(),
+        new.table.column("prediction").to_pylist(),
+        strict=True,
+    )
+    diffs = [abs(float(a) - float(b)) for a, b in pairs if float(a) != float(b)]
+    if not diffs:
+        return GpResult.succeeded(f"reproduced {len(new_u)} predictions.")
+    max_diff = format(max(diffs), ".6g")
+    unit_word = "unit" if len(diffs) == 1 else "units"
+    return GpResult.failed(
+        f"predictions differ on {len(diffs)} {unit_word} (max abs diff {max_diff})."
+    )
+
+
+def verify_rerun(
+    original: Path,
+    context: GpContext,
+    engine: Engine,
+    *,
+    weights_sha256: str,
+    clock: Callable[[], datetime],
+) -> GpResult:
+    """Re-run a stored request and check whether predictions match the original run."""
+    if not isinstance(original, Path) or original.resolve() == context.workdir.resolve():
+        raise ValueError("original must be a Path distinct from context.workdir.")
+    try:
+        req_text = (original / ARTIFACTS[3]).read_text(encoding="utf-8")
+        record = load_run_record(original / ARTIFACTS[2])
+    except (OSError, ValueError) as exc:
+        return _fail(exc)
+    if weights_sha256 != record.weights_sha256:
+        return GpResult.failed("weights differ from original run record.")
+    if record.code_digest != policy.file_sha256(Path(__file__)):
+        return GpResult.failed("code differs from original run record.")
+    params = dict(context.params) if isinstance(context.params, Mapping) else {}
+    params["request"] = req_text
+    res = run(replace(context, params=params), engine, weights_sha256=weights_sha256, clock=clock)
+    return res if not res.ok else _compare_predictions(original, context.workdir)
