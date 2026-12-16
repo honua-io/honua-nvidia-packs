@@ -1,0 +1,258 @@
+"""Fire-weather pack turning a FourCastNet 3 forecast into honua-fire artifacts."""
+
+import json
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Protocol
+
+import xarray as xr
+from honua_fire import contract, policy, predictions
+from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord
+
+from honua_nvidia import __version__, earth2
+from honua_nvidia.contract import GpContext, GpResult
+
+__all__ = [
+    "REQUEST_SCHEMA",
+    "MODEL_CARD",
+    "SOURCE",
+    "STEP_HOURS",
+    "MODEL_VARIABLES",
+    "UNITS",
+    "ARTIFACTS",
+    "WEIGHTS_INPUT",
+    "Request",
+    "Forecast",
+    "Engine",
+    "parse_request",
+    "run",
+    "execute",
+]
+
+REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
+MODEL_CARD = "fourcastnet3"
+SOURCE = "era5"
+STEP_HOURS = 6
+MODEL_VARIABLES: dict[str, tuple[str, ...]] = {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
+UNITS: dict[str, str] = {"t2m": "K", "ws10m": "m s-1"}
+ARTIFACTS = ("predictions.parquet", "plan.json", "record.json")
+WEIGHTS_INPUT = "model_weights"
+
+_REQ_HEAD = "schema run_id arm namespace variable init_at lead_hours stations clusters"
+_REQUEST_KEYS = frozenset(f"{_REQ_HEAD} delay_hours seed".split())
+_STATION_KEYS = frozenset({"id", "lat", "lon"})
+_NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
+_HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+@dataclass(frozen=True)
+class Request:
+    run_id: str
+    arm: str
+    namespace: str
+    variable: str
+    init_at: datetime
+    lead_hours: tuple[int, ...]
+    stations: tuple[earth2.Station, ...]
+    clusters: dict[str, str]
+    delay_hours: int
+    seed: int
+
+
+@dataclass(frozen=True)
+class Forecast:
+    data: xr.Dataset
+    input_digest: str
+    device: str
+
+
+class Engine(Protocol):
+    def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast: ...
+
+
+def _check(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ValueError(msg)
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out = dict(pairs)
+    _check(len(out) == len(pairs), "duplicate key in request JSON.")
+    return out
+
+
+def _req_hex64(value: object, name: str) -> str:
+    if not isinstance(value, str) or _HEX64_RE.fullmatch(value) is None:
+        raise ValueError(f"{name} must be 64 lower-case hex characters.")
+    return value
+
+
+def _req_int0(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int.")
+    return value
+
+
+def _parse_init_at(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("init_at must be an ISO-8601 timestamp string.")
+    dt = datetime.fromisoformat(value)
+    _check(dt.tzinfo is not None and dt.utcoffset() == timedelta(0), "init_at must be UTC.")
+    utc = dt.astimezone(UTC)
+    _check(not (utc.minute or utc.second or utc.microsecond or utc.hour % STEP_HOURS), "bad init.")
+    return utc
+
+
+def _parse_lead_hours(value: object) -> tuple[int, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("lead_hours must be a non-empty list.")
+    bad = [x for x in value if isinstance(x, bool) or not isinstance(x, int) or x <= 0]
+    _check(not bad and all(int(x) % STEP_HOURS == 0 for x in value), "bad lead_hours.")
+    leads = tuple(sorted(int(x) for x in value))
+    _check(len(set(leads)) == len(leads), "duplicate lead hour.")
+    return leads
+
+
+def _parse_stations(value: object) -> tuple[earth2.Station, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("stations must be a non-empty list.")
+    _check(all(isinstance(x, dict) and set(x) == _STATION_KEYS for x in value), "bad station.")
+    out = tuple(earth2.Station(id=x["id"], lat=x["lat"], lon=x["lon"]) for x in value)
+    _check(len({st.id for st in out}) == len(out), "duplicate station id.")
+    return out
+
+
+def parse_request(params: Mapping[str, object]) -> Request:
+    """Parse and check the JSON request string in params['request']."""
+    raw = params.get("request") if isinstance(params, Mapping) else None
+    if not isinstance(raw, str):
+        raise ValueError("params must be a mapping holding a JSON string under 'request'.")
+    doc = json.loads(raw, object_pairs_hook=_unique_pairs)
+    if not isinstance(doc, dict) or set(doc.keys()) != _REQUEST_KEYS:
+        raise ValueError("request JSON must be an object with the exact required keys.")
+    _check(doc["schema"] == REQUEST_SCHEMA, f"schema must equal {REQUEST_SCHEMA!r}.")
+    run_id, arm, ns, var = doc["run_id"], doc["arm"], doc["namespace"], doc["variable"]
+    if not isinstance(run_id, str) or not isinstance(arm, str):
+        raise ValueError("run_id and arm must be strings.")
+    if not isinstance(ns, str) or not isinstance(var, str):
+        raise ValueError("namespace and variable must be strings.")
+    _check(bool(run_id.strip() and arm.strip()), "run_id and arm must be non-empty.")
+    _check(_NAMESPACE_RE.fullmatch(ns) is not None and var in UNITS, "bad namespace or variable.")
+    clusters = doc["clusters"]
+    if not isinstance(clusters, dict):
+        raise ValueError("clusters must be an object of text to text.")
+    _check(all(isinstance(k, str) and isinstance(v, str) for k, v in clusters.items()), "bad map.")
+    init, leads = _parse_init_at(doc["init_at"]), _parse_lead_hours(doc["lead_hours"])
+    st = _parse_stations(doc["stations"])
+    delay, seed = _req_int0(doc["delay_hours"], "delay_hours"), _req_int0(doc["seed"], "seed")
+    return Request(run_id, arm, ns, var, init, leads, st, dict(clusters), delay, seed)
+
+
+def _call_clock(clock: Callable[[], datetime]) -> datetime:
+    ts = clock()
+    if not isinstance(ts, datetime) or ts.tzinfo is None or ts.utcoffset() != timedelta(0):
+        raise ValueError("clock must return a datetime with UTC offset zero.")
+    return ts.astimezone(UTC)
+
+
+def _build_outputs(
+    context: GpContext, engine: Engine, weights_sha256: str, clock: Callable[[], datetime]
+) -> tuple[predictions.PredictionSet, RunPlan, RunRecord]:
+    req = parse_request(context.params)
+    context.cancellation.raise_if_cancelled()
+    clean_weights = _req_hex64(weights_sha256, "weights_sha256")
+    started = _call_clock(clock)
+    fc = engine.forecast(req.init_at, max(req.lead_hours) // STEP_HOURS, req.seed)
+    if not isinstance(fc, Forecast) or not isinstance(fc.data, xr.Dataset):
+        raise ValueError("engine must return a Forecast holding an xarray.Dataset.")
+    needed = MODEL_VARIABLES[req.variable]
+    _check(all(n in fc.data.data_vars for n in needed), f"forecast missing variables {needed}.")
+    input_digest = _req_hex64(fc.input_digest, "input_digest")
+    data = earth2.wind_speed(fc.data) if req.variable == "ws10m" else fc.data
+    all_samples = earth2.sample(data, req.stations, req.variable)
+    _check(all(s.init_at == req.init_at for s in all_samples), "forecast time != init_at.")
+    kept = tuple(s for s in all_samples if s.lead_hours in req.lead_hours)
+    _check({s.lead_hours for s in kept} == set(req.lead_hours), "missing requested lead hours.")
+    preds = earth2.to_predictions(
+        kept,
+        arm=req.arm,
+        units=UNITS[req.variable],
+        run_id=req.run_id,
+        namespace=req.namespace,
+        delay_hours=req.delay_hours,
+        clusters=req.clusters,
+        synthetic=False,
+    )
+    lons = [st.lon - 360.0 if st.lon > 180.0 else st.lon for st in req.stations]
+    lats, valid = [st.lat for st in req.stations], [s.valid_at for s in kept]
+    plan = RunPlan(
+        model_card=MODEL_CARD,
+        model_inputs=(SOURCE,),
+        input_sources=(SOURCE,),
+        variables=needed,
+        area=Area(west=min(lons), south=min(lats), east=max(lons), north=max(lats)),
+        lead_hours=req.lead_hours,
+        valid_from=min(valid),
+        valid_to=max(valid),
+    )
+    finished = _call_clock(clock)
+    scored = tuple(sorted({str(c) for c in preds.table.column("cluster_id").to_pylist()}))
+    inp = InputUse(
+        source=SOURCE,
+        data_from=req.init_at,
+        data_to=req.init_at,
+        latest_offset_hours=float(-req.delay_hours),
+        digest=input_digest,
+    )
+    record = RunRecord(
+        schema_version=RUN_SCHEMA,
+        run_id=req.run_id,
+        plan=plan,
+        started_at=started,
+        finished_at=finished,
+        code_version=__version__,
+        code_digest=policy.file_sha256(Path(__file__)),
+        weights_sha256=clean_weights,
+        weights_licence="apache-2.0",
+        fitted=False,
+        label_version=None,
+        folds=(Fold(scored=scored, fitted_on=(), labels_until=None),),
+        inputs=(inp,),
+        seed=req.seed,
+        device=fc.device,
+        synthetic=False,
+        cost=None,
+    )
+    return preds, plan, record
+
+
+def run(
+    context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]
+) -> GpResult:
+    """Run the fire-weather pack against engine and write and register its three artifacts."""
+    try:
+        preds, plan, record = _build_outputs(context, engine, weights_sha256, clock)
+    except ValueError as exc:
+        return GpResult.failed(str(exc) or type(exc).__name__)
+    predictions.write_predictions(preds, context.workdir / ARTIFACTS[0])
+    for name, obj in ((ARTIFACTS[1], plan), (ARTIFACTS[2], record)):
+        txt = contract.canonical_json(obj.model_dump(mode="json")) + "\n"
+        (context.workdir / name).write_text(txt, encoding="utf-8")
+    for name in ARTIFACTS:
+        context.output.add_artifact(name, context.workdir / name)
+    context.progress.report(100, "complete")
+    return GpResult.succeeded(f"Wrote {int(preds.table.num_rows)} predictions.")
+
+
+def execute(context: GpContext) -> GpResult:
+    """Honua Server GPU worker entry point for the fire-weather pack."""
+    weights = context.inputs.get(WEIGHTS_INPUT)
+    if not isinstance(weights, Path) or not weights.is_file():
+        return GpResult.failed(f"Missing or invalid input {WEIGHTS_INPUT!r}.")
+    from honua_nvidia.engine import load_engine
+
+    sha, eng = policy.file_sha256(weights), load_engine(weights, context.workdir)
+    return run(context, eng, weights_sha256=sha, clock=lambda: datetime.now(UTC))

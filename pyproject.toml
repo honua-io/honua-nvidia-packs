@@ -71,3 +71,7 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["nemo_gym", "nemo_gym.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["earth2studio", "earth2studio.*", "torch"]
+ignore_missing_imports = true
