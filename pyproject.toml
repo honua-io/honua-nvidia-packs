@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Compute adapters that run NVIDIA models and hand output files to honua-fire."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 authors = [
     { name = "Mike McDougall", email = "mike@honua.io" },
 ]
@@ -23,6 +23,9 @@ dev = [
     "mypy>=1.11",
 ]
 
+[tool.uv]
+environments = ["sys_platform == 'linux'"]
+
 [tool.uv.sources]
 honua-fire = { path = "../honua-fire", editable = false }
 
@@ -34,7 +37,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py312"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
@@ -47,16 +50,6 @@ max-statements = 60
 
 [tool.ruff.lint.isort]
 known-first-party = ["honua_nvidia"]
-
-[tool.ruff.lint.per-file-ignores]
-"tests/standard/surface.py" = ["E501"]
-"tests/standard/test_server_contract.py" = ["E501"]
-
-[tool.ruff.format]
-exclude = [
-    "tests/standard/surface.py",
-    "tests/standard/test_server_contract.py",
-]
 
 [tool.mypy]
 strict = true
