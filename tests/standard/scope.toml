@@ -10,8 +10,8 @@ total_ceiling = 2500
 "earth2.py" = 300
 "gym.py" = 250
 "gym_server.py" = 120
-"fire_weather.py" = 260
-"engine.py" = 100
+"fire_weather.py" = 330
+"engine.py" = 130
 
 [active]
 modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_server.py", "fire_weather.py", "engine.py"]
@@ -26,8 +26,8 @@ modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_s
 "earth2.py" = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
 "gym.py" = ["TASK_SCHEMA", "ORDER", "Task", "Call", "Score", "load_tasks", "read_response", "score"]
 "gym_server.py" = ["SCORED_AT", "FireVerifyRequest", "FireVerifier", "FireResourcesServerConfig", "FireResourcesServer", "VERIFIER_FIXTURE"]
-"fire_weather.py" = ["REQUEST_SCHEMA", "MODEL_CARD", "SOURCE", "STEP_HOURS", "MODEL_VARIABLES", "UNITS", "ARTIFACTS", "WEIGHTS_INPUT", "Request", "Forecast", "Engine", "parse_request", "run", "execute"]
-"engine.py" = ["Earth2Engine", "load_engine"]
+"fire_weather.py" = ["REQUEST_SCHEMA", "MODEL_CARD", "SOURCE", "STEP_HOURS", "MODEL_VARIABLES", "UNITS", "ARTIFACTS", "WEIGHTS_INPUT", "Request", "Forecast", "Engine", "parse_request", "run", "execute", "verify_rerun"]
+"engine.py" = ["Earth2Engine", "load_engine", "archive_digest"]
 
 [constants]
 
@@ -44,7 +44,7 @@ MODEL_CARD = "fourcastnet3"
 SOURCE = "era5"
 STEP_HOURS = 6
 WEIGHTS_INPUT = "model_weights"
-ARTIFACTS = ["predictions.parquet", "plan.json", "record.json"]
+ARTIFACTS = ["predictions.parquet", "plan.json", "record.json", "request.json"]
 
 [data]
 [data.files]

@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 10 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e and 8b). Text marked **(v10)** is new or changed since version 9; **(v9)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 11 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b and 8c). Text marked **(v11)** is new or changed since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
@@ -411,14 +411,14 @@ Stage 7e. Python `>=3.11,<3.15` again; the extra `gym` only on Python 3.14 or la
 The first pack: one FourCastNet 3 forecast, taken at stations, handed over as the three files honua-fire's steps
 `check-fit` and `evaluate` read. On Honua Server the harness calls `execute(context)`; the module is baked into the worker
 image. It runs no check and judges nothing: that is honua-fire's part. It imports `honua_fire`, `xarray`, `numpy`,
-this package and the standard library; never `torch` or `earth2studio` (engine.py does). Ceiling 260 lines.
+this package and the standard library; never `torch` or `earth2studio` (engine.py does). Ceiling 330 lines **(v11: was 260)**.
 
 ```python
 REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
 MODEL_CARD = "fourcastnet3"; SOURCE = "era5"; STEP_HOURS = 6; WEIGHTS_INPUT = "model_weights"
 MODEL_VARIABLES = {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}      # what is asked of the model for each scored variable
 UNITS = {"t2m": "K", "ws10m": "m s-1"}
-ARTIFACTS = ("predictions.parquet", "plan.json", "record.json")
+ARTIFACTS = ("predictions.parquet", "plan.json", "record.json", "request.json")      # (v11) the request
 
 class Request:      # frozen dataclass
     run_id: str; arm: str; namespace: str; variable: str; init_at: datetime; lead_hours: tuple[int, ...]
@@ -430,6 +430,7 @@ class Engine(Protocol):
 def parse_request(params: Mapping[str, object]) -> Request
 def run(context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]) -> GpResult
 def execute(context: GpContext) -> GpResult
+def verify_rerun(original: Path, context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]) -> GpResult      # (v11)
 ```
 
 `parse_request` reads `params["request"]`, a JSON text (the server hands parameters over as strings). The document has
@@ -461,7 +462,8 @@ is a multiple of `STEP_HOURS`; `lead_hours` that is empty, repeats a value, or h
    data_to=init_at, latest_offset_hours=float(-delay_hours), digest=input_digest),), seed, device=<the forecast's>,
    synthetic=False, cost=None)`.
 7. Write `predictions.parquet` (`write_predictions`), `plan.json` and `record.json` (`canonical_json(model_dump(
-   mode="json"))` and a newline) into `context.workdir`, register each with `context.output.add_artifact` under its
+   mode="json"))` and a newline) and **(v11)** `request.json` (`canonical_json` of the request document as it was given,
+   that is of `json.loads(params["request"])`, and a newline) into `context.workdir`, register each with `context.output.add_artifact` under its
    name in the order of `ARTIFACTS`, report progress 100, and return `GpResult.succeeded()` with a message naming the
    number of predictions.
 
@@ -471,7 +473,8 @@ Nothing is filled in, clipped or dropped; `weights_sha256` that is not 64 lower-
 the engine is called. `clock` must return a time with offset zero.
 
 `execute(context)` is the entry point the lock names (`honua_nvidia.fire_weather:execute`). It takes the weights file
-`context.inputs[WEIGHTS_INPUT]` (absent: `GpResult.failed`), computes its SHA-256 with `honua_fire.policy.file_sha256`,
+`context.inputs[WEIGHTS_INPUT]` (absent: `GpResult.failed`), computes **(v11)** `engine.archive_digest` of it (a `ValueError` there is a
+`GpResult.failed`; version 10 took the hash of the file, which changes each time the same weights are packed),
 builds the engine with `engine.load_engine(weights, context.workdir)` (imported inside the function), and returns
 `run(context, engine, weights_sha256=..., clock=<now in UTC>)`. It is the one function of this module the offline
 tests do not run to the end; they check that it fails cleanly without weights.
@@ -484,7 +487,7 @@ the same three files byte for byte under a fixed clock; a cancelled token raises
 ## engine.py (FourCastNet 3 through earth2studio; tag PACK) **(v10)**
 
 The only module that imports `torch` and `earth2studio`, and only inside its functions, so that importing it needs
-neither. The package does not declare them: the worker image installs `earth2studio[fcn3]` 1.0.x and a `torch` build
+neither. Ceiling 130 lines **(v11: was 100)**. The package does not declare them: the worker image installs `earth2studio[fcn3]` 1.0.x and a `torch` build
 for its GPU, pinned there. mypy gets one override for `earth2studio`, `earth2studio.*`, `torch` with
 `ignore_missing_imports`. Ceiling 100 lines. It cannot run in the offline checks; it is run on the GPU in stage 8.
 
@@ -493,6 +496,7 @@ class Earth2Engine:     # implements fire_weather.Engine
     def __init__(self, model: Any, source: Any, device: str) -> None
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast
 def load_engine(weights: Path, workdir: Path) -> Earth2Engine
+def archive_digest(weights: Path) -> str            # (v11)
 ```
 
 `load_engine`: `weights` is one tar file holding the model package of the card's publisher (the files of
@@ -511,6 +515,46 @@ one, is dropped by selection, never by averaging; of any other size it is a `Val
 Offline tests (tag PACK) call `Earth2Engine` with a made-up model and source only where no `torch` is needed: the
 digest of the wrapped source on known arrays, and `load_engine` refusing an existing folder and a tar with a path
 that leaves it.
+
+### What version 11 adds to the two modules **(v11)**
+
+`engine.archive_digest(weights)` is the identity of the weights: it depends on the files in the archive and not on how
+the archive was packed. Open the tar; take every member that is a regular file; its name is the member name with any
+leading `./` removed. Refuse, with `ValueError`: a member that is a link or a device; a name that is empty, absolute, or
+has a `..` part; two members with one name; an archive with no regular file; a file that is not a tar. Folders are
+skipped. The digest is the SHA-256 of the UTF-8 text made of one line per file, sorted by name:
+`<sha256 of the file's bytes, lower-case hex>`, two spaces, `<name>`, and a newline (the format of `sha256sum`).
+It imports the standard library only and reads each file in pieces.
+
+`fire_weather.verify_rerun(original, context, engine, ...)` answers one question: does running the stored request
+again, with the same weights and the same code, give the same predictions? It is how someone other than the producer
+checks that predictions came from the stated weights (honua-fire's replay recomputes the verdict from the
+predictions; it cannot tell where the predictions came from). `original` is a folder holding the four artifacts of an
+earlier run.
+
+1. Read `original/request.json` and `original/record.json` (`load_run_record`). A missing or unreadable file is a
+   `GpResult.failed`.
+2. `weights_sha256` differs from the record's: `GpResult.failed` whose message contains `weights differ`. The record's
+   `code_digest` differs from the SHA-256 of this module's file: `GpResult.failed` containing `code differs`. Neither
+   starts the engine.
+3. `run(...)` with the stored request as `params["request"]`, into `context` (its work folder must not be `original`:
+   `ValueError`). A failed result is returned as it is.
+4. Compare the new `predictions.parquet` with the original through `read_predictions`: the same unit ids in the same
+   order, and each prediction equal as a float. Equal: `GpResult.succeeded` whose message contains `reproduced` and
+   the number of predictions. Otherwise `GpResult.failed` whose message contains `predictions differ`, the number of
+   units that differ and the largest absolute difference (`format(x, ".6g")`); a different set of units says so.
+   No tolerance is applied and none can be passed: whether a small difference matters is for the reader of the message.
+
+Tests (tag PACK): the digest of an archive packed twice with different member order, times and a leading `./` is the
+same, and changes when one byte of one file changes; each refusal; `run` writes `request.json` that parses back to the
+request; `verify_rerun` reproduces a run of the made-up engine, reports a changed prediction with its size, and
+refuses other weights and other code without calling the engine.
+
+## Changes in version 11
+
+Stage 8c, from the first run on a GPU and from a survey of how others check agents' results: the weights are named by
+`archive_digest`; a run keeps its request; `verify_rerun`. Ceilings of `fire_weather.py` and `engine.py` raised within
+the total.
 
 ## Changes in version 10
 
