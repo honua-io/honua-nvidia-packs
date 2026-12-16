@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 7 (stages 7a, 7c, 7b, 9a, 7d and 9b). Text marked **(v7)** is new or changed since version 6; **(v6)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 8 (stages 7a, 7c, 7b, 9a, 7d and 9b). Text marked **(v8)** is new or changed since version 7; **(v7)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
@@ -375,7 +375,8 @@ VERIFIER_FIXTURE = VerifierFixture(server_factory=FireVerifier, request_model=Fi
    wrong, not the agent.
 2. `output` is every item of `body.response.output` as `item.model_dump(mode="json")`. `read_response(output)` gives the
    calls and the final text. If it raises `ValueError`, the result is reward `0.0` with
-   `failure_kind="honua_fire:BAD_RESPONSE"` and `failure_reason` the text of the error.
+   `failure_kind="honua_fire:bad_response"` **(v8: lower case, the form NeMo Gym asks of a server's own kinds)** and
+   `failure_reason` the text of the error.
 3. Otherwise `score(task, calls, text, <a new temporary folder, removed afterwards>, clock=<always SCORED_AT>)`. The
    result is `BaseVerifyResponse(**body.model_dump(), reward=score.reward, failure_reason=<the reason codes joined with
    ", ", or None when there is none>)`. `mask_sample` is never set: every reward here is a valid measurement.
@@ -391,3 +392,10 @@ session that breaks a rule, with none; one malformed request. NeMo Gym's `exerci
 Stage 9b: the module `gym_server.py`, the extra `gym`, the data file `data/gym/verifier_cases.jsonl`, Python 3.14, one
 environment for every check. earth2.py: the half-step bound. gym.py: only what the type check needs now that honua-fire
 is typed; no change of behaviour.
+
+## Changes in version 8
+
+gym_server.py: the failure kind is `honua_fire:bad_response`. As built in stage 9b and accepted: ruff's rule `UP037` is
+switched off for the project (the quoted annotations of contract.py are the server's own); `cases_path` is built from
+the module's own file. One warning of a package NeMo Gym brings with it may be silenced in
+`[tool.pytest.ini_options] filterwarnings`, by its exact message and category.
