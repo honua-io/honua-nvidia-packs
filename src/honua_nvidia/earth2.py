@@ -20,12 +20,12 @@ _REQUIRED_DIMS = frozenset({"time", "lead_time", "lat", "lon"})
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-def _check_real_number(value: object, name: str) -> float:
+def _check_bound(value: object, name: str, lo: float, hi: float) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"{name} must be a finite int or float.")
     result = float(value)
-    if not math.isfinite(result):
-        raise ValueError(f"{name} must be finite.")
+    if not math.isfinite(result) or result < lo or result > hi:
+        raise ValueError(f"{name} must be finite and within range.")
     return result
 
 
@@ -50,14 +50,8 @@ class Station:
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or _STATION_ID_RE.fullmatch(self.id) is None:
             raise ValueError("station id must match ^[a-z0-9][a-z0-9_]{0,63}$.")
-        lat_val = _check_real_number(self.lat, "lat")
-        lon_val = _check_real_number(self.lon, "lon")
-        if lat_val < -90.0 or lat_val > 90.0:
-            raise ValueError("lat must lie within -90 to 90.")
-        if lon_val < -180.0 or lon_val > 360.0:
-            raise ValueError("lon must lie within -180 to 360.")
-        object.__setattr__(self, "lat", lat_val)
-        object.__setattr__(self, "lon", lon_val)
+        object.__setattr__(self, "lat", _check_bound(self.lat, "lat", -90.0, 90.0))
+        object.__setattr__(self, "lon", _check_bound(self.lon, "lon", -180.0, 360.0))
 
 
 @dataclass(frozen=True)
@@ -65,7 +59,7 @@ class Sample:
     """One forecast value taken from a grid at a station."""
 
     station: str
-    issued_at: datetime
+    init_at: datetime
     valid_at: datetime
     lead_hours: int
     value: float
@@ -78,6 +72,8 @@ def unit_id(namespace: str, station: str, valid_at: datetime, lead_hours: int) -
     if not isinstance(station, str) or _STATION_ID_RE.fullmatch(station) is None:
         raise ValueError("station must match ^[a-z0-9][a-z0-9_]{0,63}$.")
     utc = _check_utc_datetime(valid_at, "valid_at")
+    if utc.second != 0 or utc.microsecond != 0:
+        raise ValueError("valid_at must be on a whole minute.")
     if isinstance(lead_hours, bool) or not isinstance(lead_hours, int) or lead_hours < 0:
         raise ValueError("lead_hours must be a non-negative int.")
     stamp = f"{utc.year:04d}{utc.month:02d}{utc.day:02d}T{utc.hour:02d}{utc.minute:02d}Z"
@@ -109,15 +105,13 @@ def _validate_stations(stations: Sequence[Station]) -> list[Station]:
     if isinstance(stations, str | bytes) or not isinstance(stations, Sequence) or not stations:
         raise ValueError("stations must be a non-empty sequence of Station.")
     seen: set[str] = set()
-    checked: list[Station] = []
     for item in stations:
         if not isinstance(item, Station):
             raise ValueError("every element of stations must be a Station.")
         if item.id in seen:
             raise ValueError(f"duplicate station id: {item.id!r}.")
         seen.add(item.id)
-        checked.append(item)
-    return sorted(checked, key=lambda st: st.id)
+    return sorted(stations, key=lambda st: st.id)
 
 
 def _extract_coord(arr: xr.DataArray, name: str) -> NDArray[Any]:
@@ -175,14 +169,16 @@ def _extract_spatial_axis(
         raise ValueError(f"{name} axis must be strictly rising or strictly falling.")
     if bool(np.any(vals < lo)) or bool(np.any(vals > hi)):
         raise ValueError(f"{name} axis values out of bounds.")
-    return vals, float(np.max(np.abs(diffs)))
+    steps = np.abs(diffs)
+    step = float(steps[0])
+    if bool(np.any(np.abs(steps - step) > 1e-6 * step)):
+        raise ValueError(f"{name} axis must have equal steps.")
+    return vals, step
 
 
-def _nearest_index(
-    distances: NDArray[np.float64], max_step: float, label: str, station_id: str
-) -> int:
+def _nearest_index(distances: NDArray[np.float64], step: float, label: str, station_id: str) -> int:
     idx = int(np.argmin(distances))
-    if float(distances[idx]) > max_step:
+    if float(distances[idx]) > 0.5 * step * (1 + 1e-9):
         raise ValueError(f"station {station_id!r} is outside the grid on {label}.")
     return idx
 
@@ -206,7 +202,7 @@ def sample(data: xr.Dataset, stations: Sequence[Station], variable: str) -> tupl
     if not _is_real_numeric(arr.dtype):
         raise ValueError(f"variable {variable!r} must have a numeric dtype.")
 
-    issued_times = _extract_times(arr)
+    init_times = _extract_times(arr)
     lead_hours = _extract_lead_hours(arr)
     lat, lat_step = _extract_spatial_axis(arr, "lat", -90.0, 90.0)
     lon, lon_step = _extract_spatial_axis(arr, "lon", -180.0, 360.0)
@@ -221,21 +217,39 @@ def sample(data: xr.Dataset, stations: Sequence[Station], variable: str) -> tupl
         )
         for st in sorted_stations
     ]
-    time_order = sorted(range(len(issued_times)), key=lambda i: issued_times[i])
+    time_order = sorted(range(len(init_times)), key=lambda i: init_times[i])
     lead_order = sorted(range(len(lead_hours)), key=lambda i: lead_hours[i])
     grid = arr.transpose("time", "lead_time", "lat", "lon").to_numpy()
 
     out: list[Sample] = []
     for st, lat_i, lon_i in station_idx:
         for t_i in time_order:
-            issued = issued_times[t_i]
+            init_at = init_times[t_i]
             for l_i in lead_order:
                 lead_h = lead_hours[l_i]
                 val = float(grid[t_i, l_i, lat_i, lon_i])
                 if not math.isfinite(val):
                     raise ValueError(f"non-finite value sampled for station {st.id!r}.")
-                out.append(Sample(st.id, issued, issued + timedelta(hours=lead_h), lead_h, val))
+                out.append(Sample(st.id, init_at, init_at + timedelta(hours=lead_h), lead_h, val))
     return tuple(out)
+
+
+def _check_delay(delay_hours: object) -> timedelta:
+    if isinstance(delay_hours, bool) or not isinstance(delay_hours, int) or delay_hours < 0:
+        raise ValueError("delay_hours must be a non-negative int.")
+    try:
+        return timedelta(hours=delay_hours)
+    except OverflowError as exc:
+        raise ValueError("delay_hours is out of range.") from exc
+
+
+def _issued_at(init_at: object, delay: timedelta) -> object:
+    if not isinstance(init_at, datetime) or init_at.tzinfo is None or init_at.utcoffset() is None:
+        return init_at
+    try:
+        return init_at.astimezone(UTC) + delay
+    except OverflowError as exc:
+        raise ValueError("issued_at is out of datetime range.") from exc
 
 
 def to_predictions(
@@ -245,6 +259,7 @@ def to_predictions(
     units: str,
     run_id: str,
     namespace: str,
+    delay_hours: int,
     clusters: Mapping[str, str],
     synthetic: bool,
 ) -> PredictionSet:
@@ -253,14 +268,12 @@ def to_predictions(
         raise ValueError("samples must be a non-empty sequence of Sample.")
     if not isinstance(namespace, str) or _NAMESPACE_RE.fullmatch(namespace) is None:
         raise ValueError("namespace must match ^[a-z][a-z0-9_]*$.")
+    delay = _check_delay(delay_hours)
     if not isinstance(clusters, Mapping):
         raise ValueError("clusters must be a mapping.")
 
-    unit_ids: list[str] = []
-    cluster_ids: list[str] = []
-    valid_ats: list[datetime] = []
-    predictions: list[float] = []
-    issued_ats: list[datetime] = []
+    cols = ("unit_id", "cluster_id", "arm", "valid_at", "prediction", "issued_at")
+    columns: dict[str, list[object]] = {name: [] for name in cols}
     for item in samples:
         if not isinstance(item, Sample):
             raise ValueError("every element of samples must be a Sample.")
@@ -269,18 +282,10 @@ def to_predictions(
         day_key = f"{valid_utc.year:04d}-{valid_utc.month:02d}-{valid_utc.day:02d}"
         if day_key not in clusters:
             raise ValueError(f"clusters does not hold valid date {day_key!r}.")
-        unit_ids.append(uid)
-        cluster_ids.append(clusters[day_key])
-        valid_ats.append(item.valid_at)
-        predictions.append(item.value)
-        issued_ats.append(item.issued_at)
-
-    columns: dict[str, Sequence[object]] = {
-        "unit_id": unit_ids,
-        "cluster_id": cluster_ids,
-        "arm": [arm] * len(unit_ids),
-        "valid_at": valid_ats,
-        "prediction": predictions,
-        "issued_at": issued_ats,
-    }
+        columns["unit_id"].append(uid)
+        columns["cluster_id"].append(clusters[day_key])
+        columns["arm"].append(arm)
+        columns["valid_at"].append(item.valid_at)
+        columns["prediction"].append(item.value)
+        columns["issued_at"].append(_issued_at(item.init_at, delay))
     return make_predictions(columns, units=units, synthetic=synthetic, run_id=run_id)

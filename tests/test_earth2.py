@@ -100,11 +100,16 @@ def test_station_refuses_invalid_lon(bad_lon: Any) -> None:
 
 
 def test_sample_dataclass_is_frozen() -> None:
-    """E2: Sample stores its five fields and is immutable as a frozen dataclass."""
+    """E2: Sample stores its five fields with init_at and is immutable as a frozen dataclass."""
     t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
-    item = Sample("stn_1", t0, t0 + timedelta(hours=6), 6, 12.5)
+    t6 = t0 + timedelta(hours=6)
+    item = Sample(station="stn_1", init_at=t0, valid_at=t6, lead_hours=6, value=12.5)
     assert item.station == "stn_1"
+    assert item.init_at == t0
+    assert item.valid_at == t6
+    assert item.lead_hours == 6
     assert item.value == 12.5
+    assert not hasattr(item, "issued_at")
     with pytest.raises(FrozenInstanceError):
         item.value = 0.0  # type: ignore[misc]
 
@@ -136,13 +141,16 @@ def test_unit_id_formats_utc_other_timezones_and_lead_hours() -> None:
         ("e2", "stn_1", datetime(2024, 8, 1, tzinfo=_NullOffsetTz()), 6),
         ("e2", "stn_1", date(2024, 8, 1), 6),
         ("e2", "stn_1", "2024-08-01T00:00Z", 6),
+        ("e2", "stn_1", datetime(2024, 8, 1, 0, 0, 1, tzinfo=UTC), 6),
+        ("e2", "stn_1", datetime(2024, 8, 1, 0, 0, 30, tzinfo=timezone(timedelta(hours=-10))), 6),
+        ("e2", "stn_1", datetime(2024, 8, 1, 0, 0, 0, 1, tzinfo=UTC), 6),
         ("e2", "stn_1", datetime(2024, 8, 1, tzinfo=UTC), -1),
         ("e2", "stn_1", datetime(2024, 8, 1, tzinfo=UTC), True),
         ("e2", "stn_1", datetime(2024, 8, 1, tzinfo=UTC), 6.0),
     ],
 )
 def test_unit_id_refuses_invalid_arguments(ns: Any, stn: Any, dt: Any, lead: Any) -> None:
-    """E2: unit_id refuses invalid namespace, station, naive datetime, or bad lead_hours."""
+    """E2: unit_id refuses invalid namespace, station, non-minute datetime, or bad lead_hours."""
     with pytest.raises(ValueError):
         unit_id(ns, stn, dt, lead)
 
@@ -211,18 +219,18 @@ def test_sample_hand_worked_nearest_negative_lon_ties_dims_and_lat_directions() 
 
 
 def test_sample_longitude_wrap_falling_lon_and_edge_step_acceptance() -> None:
-    """E2: sample handles circular wrap, falling lon ties, and non-uniform edge steps."""
+    """E2: sample handles circular wrap, falling lon ties, and half-step edge acceptance."""
     times = np.array(["2024-08-01T00:00:00"], dtype="datetime64[s]")
     leads = np.array([0], dtype="timedelta64[h]")
-    # Non-uniform lat [30.0, 30.5, 32.0] -> max step = 1.5; falling lon [359.5, 358.5] -> step 1.0
-    lats = np.array([30.0, 30.5, 32.0], dtype=np.float64)
+    # Uniform lat [30.0, 31.0, 32.0] -> step 1.0; falling lon [359.5, 358.5] -> step 1.0
+    lats = np.array([30.0, 31.0, 32.0], dtype=np.float64)
     lons = np.array([359.5, 358.5], dtype=np.float64)
     plane = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]], dtype=np.float64)
     ds = _make_grid(times=times, leads=leads, lats=lats, lons=lons, values=plane[None, None, :, :])
 
     t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
-    # Station at lat=28.5 is exactly max_step (1.5) from 30.0; lon=0.5 is 1.0 from 359.5 across 0.
-    st_edge = Station("edge", 28.5, 0.5)
+    # Station at lat=29.5 is 0.5 (half step) from 30.0; lon=0.0 is 0.5 from 359.5 across 0/360.
+    st_edge = Station("edge", 29.5, 0.0)
     # Station at lon=-1.0 (=359.0) ties 359.5 (idx 0) and 358.5 (idx 1) -> lower index 0.
     st_tie = Station("tie", 32.0, -1.0)
     assert sample(ds, [st_tie, st_edge], "t2m") == (
@@ -244,7 +252,7 @@ def test_sample_longitude_wrap_falling_lon_and_edge_step_acceptance() -> None:
 
 
 def test_sample_two_start_times_two_lead_times_and_output_order() -> None:
-    """E2: sample computes issued_at, valid_at, lead_hours and orders by station, time, lead."""
+    """E2: sample computes init_at, valid_at, lead_hours and orders by station, time, lead."""
     # Give times and lead_times unsorted and stations unsorted to verify sorting.
     times = np.array(["2024-08-02T00:00:00", "2024-08-01T12:00:00"], dtype="datetime64[ns]")
     leads = np.array([12 * 3600, 0], dtype="timedelta64[s]")
@@ -480,16 +488,21 @@ def test_sample_refuses_invalid_lon_axis(bad_lons: Any) -> None:
 
 
 def test_sample_refuses_stations_outside_grid_lat_or_lon() -> None:
-    """E2: sample refuses a station farther than the largest axis step on lat or lon."""
+    """E2: sample refuses a station farther than half a step beyond outermost lat or lon."""
     ds = _make_grid(lats=np.array([37.0, 38.0]), lons=np.array([237.0, 237.5, 238.0]))
+    assert len(sample(ds, [Station("north_ok", 38.5, 237.5)], "t2m")) == 2
+    assert len(sample(ds, [Station("south_ok", 36.5, 237.5)], "t2m")) == 2
+    assert len(sample(ds, [Station("east_ok", 37.5, 238.25)], "t2m")) == 2
+    assert len(sample(ds, [Station("west_ok", 37.5, 236.75)], "t2m")) == 2
+
     with pytest.raises(ValueError):
-        sample(ds, [Station("north", 39.01, 237.5)], "t2m")
+        sample(ds, [Station("north", 38.5001, 237.5)], "t2m")
     with pytest.raises(ValueError):
-        sample(ds, [Station("south", 35.99, 237.5)], "t2m")
+        sample(ds, [Station("south", 36.4999, 237.5)], "t2m")
     with pytest.raises(ValueError):
-        sample(ds, [Station("east", 37.5, 238.51)], "t2m")
+        sample(ds, [Station("east", 37.5, 238.2501)], "t2m")
     with pytest.raises(ValueError):
-        sample(ds, [Station("west", 37.5, 236.49)], "t2m")
+        sample(ds, [Station("west", 37.5, 236.7499)], "t2m")
 
 
 def test_wind_speed_matches_hand_values_preserves_input_and_aligns_dims() -> None:
@@ -595,6 +608,7 @@ def test_to_predictions_builds_exact_columns_rows_and_metadata() -> None:
         units="m/s",
         run_id="run-001",
         namespace="e2",
+        delay_hours=2,
         clusters=clusters,
         synthetic=True,
     )
@@ -624,13 +638,13 @@ def test_to_predictions_builds_exact_columns_rows_and_metadata() -> None:
     ]
     assert rows["prediction"] == [4.25, 9.5]
     assert rows["issued_at"] == [
-        datetime(2024, 8, 1, 12, 0, tzinfo=UTC),
-        datetime(2024, 8, 2, 0, 0, tzinfo=UTC),
+        datetime(2024, 8, 1, 14, 0, tzinfo=UTC),
+        datetime(2024, 8, 2, 2, 0, tzinfo=UTC),
     ]
 
 
 def test_to_predictions_has_no_argument_defaults() -> None:
-    """E2: to_predictions defines no default value for any parameter."""
+    """E2: to_predictions defines no default value for any parameter including delay_hours."""
     sig = inspect.signature(to_predictions)
     assert all(param.default is inspect.Parameter.empty for param in sig.parameters.values())
     t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
@@ -641,7 +655,18 @@ def test_to_predictions_has_no_argument_defaults() -> None:
             units="m/s",
             run_id="r1",
             namespace="e2",
+            delay_hours=0,
             clusters={"2024-08-01": "day:2024-08-01"},
+        )
+    with pytest.raises(TypeError):
+        to_predictions(  # type: ignore[call-arg]
+            [Sample("s1", t0, t0, 0, 1.0)],
+            arm="a",
+            units="m/s",
+            run_id="r1",
+            namespace="e2",
+            clusters={"2024-08-01": "day:2024-08-01"},
+            synthetic=False,
         )
 
 
@@ -655,6 +680,7 @@ def test_to_predictions_refuses_direct_and_honua_fire_errors() -> None:
         "units": "m/s",
         "run_id": "run-1",
         "namespace": "e2",
+        "delay_hours": 0,
         "clusters": {"2024-08-01": "day:2024-08-01"},
         "synthetic": False,
     }
@@ -690,6 +716,8 @@ def test_to_predictions_refuses_direct_and_honua_fire_errors() -> None:
         to_predictions([Sample("s1", t6, t0, 0, 3.0)], **base)
     with pytest.raises(FormatError):
         to_predictions([Sample("s1", datetime(2024, 8, 1, 0, 0), t6, 6, 3.0)], **base)
+    with pytest.raises(FormatError):
+        to_predictions([Sample("s1", None, t6, 6, 3.0)], **base)  # type: ignore[arg-type]
     with pytest.raises(FormatError):
         to_predictions([Sample("s1", t0, t6, 6, float("nan"))], **base)
 
@@ -751,6 +779,226 @@ def test_to_predictions_refuses_non_mapping_clusters_containing_date_key() -> No
                 units="m/s",
                 run_id="run-1",
                 namespace="e2",
+                delay_hours=0,
                 clusters=bad_clusters,  # type: ignore[arg-type]
                 synthetic=False,
             )
+
+
+def test_sample_refuses_unequal_steps_including_far_side_longitude() -> None:
+    """E2: sample refuses longitudes 0, 1, 359 with station at 180 and any unequal-step axis."""
+    ds_far = _make_grid(lats=np.array([37.0, 38.0]), lons=np.array([0.0, 1.0, 359.0]))
+    with pytest.raises(ValueError, match="equal steps"):
+        sample(ds_far, [Station("far_side", 37.0, 180.0)], "t2m")
+    with pytest.raises(ValueError, match="equal steps"):
+        sample(ds_far, [Station("near_zero", 37.0, 0.0)], "t2m")
+
+    for bad_lons in (
+        np.array([359.0, 1.0, 0.0]),
+        np.array([0.0, 1.0, 3.0]),
+        np.array([10.0, 11.0, 12.0 + 2e-6]),
+        np.array([10.0, 11.0, 12.0 - 2e-6]),
+        np.array([0.0, 0.25, 0.5 + 5e-7]),
+        np.array([12.0 + 2e-6, 11.0, 10.0]),
+    ):
+        with pytest.raises(ValueError, match="equal steps"):
+            sample(_make_grid(lons=bad_lons), [Station("s1", 37.0, float(bad_lons[0]))], "t2m")
+
+    for bad_lats in (
+        np.array([30.0, 30.5, 32.0]),
+        np.array([32.0, 30.5, 30.0]),
+        np.array([37.0, 38.0, 39.0 + 2e-6]),
+        np.array([37.0, 38.0, 39.0 - 2e-6]),
+        np.array([39.0, 38.0, 37.0 - 2e-6]),
+    ):
+        with pytest.raises(ValueError, match="equal steps"):
+            sample(_make_grid(lats=bad_lats), [Station("s1", float(bad_lats[0]), 237.0)], "t2m")
+
+    # Step variation within 1e-6 times the first step is accepted (scaled to step size).
+    ds_drift_ok = _make_grid(
+        lats=np.array([37.0, 38.0, 39.0 + 5e-7]),
+        lons=np.array([0.0, 10.0, 20.0 + 5e-6]),
+    )
+    assert len(sample(ds_drift_ok, [Station("s1", 38.0, 10.0)], "t2m")) == 2
+    ds_tenth = _make_grid(lons=np.arange(0.0, 1.0, 0.1, dtype=np.float64))
+    assert len(sample(ds_tenth, [Station("s1", 37.0, 0.5)], "t2m")) == 2
+
+
+def test_sample_half_step_edges_on_both_axes_and_world_grid_seam() -> None:
+    """E2: sample accepts exact half-step edges and refuses farther on both axes and 0/360 seam."""
+    # Rising and falling lat/lon grids: exact half-step accepted, slightly farther refused.
+    for lats in (np.array([37.0, 38.0, 39.0]), np.array([39.0, 38.0, 37.0])):
+        for lons in (np.array([237.0, 237.5, 238.0]), np.array([238.0, 237.5, 237.0])):
+            ds = _make_grid(
+                leads=np.array([0], dtype="timedelta64[h]"),
+                lats=lats,
+                lons=lons,
+            )
+            # Exact half-step on lat (step 1.0 -> 0.5) and lon (step 0.5 -> 0.25)
+            for lat_ok in (36.5, 39.5, 39.0 + 0.5 * (1 + 5e-10)):
+                assert len(sample(ds, [Station("ok", lat_ok, 237.5)], "t2m")) == 1
+            for lon_ok in (236.75, 238.25, 238.0 + 0.25 * (1 + 5e-10)):
+                assert len(sample(ds, [Station("ok", 38.0, lon_ok)], "t2m")) == 1
+
+            for lat_bad in (
+                36.5 - 1e-8,
+                39.5 + 1e-8,
+                39.0 + 0.5 * (1 + 2e-9),
+                37.0 - 0.5 * (1 + 2e-9),
+            ):
+                with pytest.raises(ValueError, match="outside the grid on lat"):
+                    sample(ds, [Station("bad", lat_bad, 237.5)], "t2m")
+            for lon_bad in (
+                236.75 - 1e-8,
+                238.25 + 1e-8,
+                238.0 + 0.25 * (1 + 2e-9),
+                237.0 - 0.25 * (1 + 2e-9),
+            ):
+                with pytest.raises(ValueError, match="outside the grid on lon"):
+                    sample(ds, [Station("bad", 38.0, lon_bad)], "t2m")
+
+    # Full world grid across the 0/360 seam (lons 0.0, 0.5, ..., 359.5; step 0.5, half-step 0.25).
+    world_lons = np.arange(0.0, 360.0, 0.5, dtype=np.float64)
+    world_vals = np.arange(world_lons.size, dtype=np.float64)[None, None, None, :].repeat(2, axis=2)
+    ds_world = _make_grid(
+        leads=np.array([0], dtype="timedelta64[h]"),
+        lats=np.array([-89.0, 89.0], dtype=np.float64),
+        lons=world_lons,
+        values=world_vals,
+    )
+    # 359.75 (-0.25) is exactly half a step from 0.0 (idx 0) and 359.5 (idx 719) -> lower index 0.
+    got_seam = sample(ds_world, [Station("seam_tie", 0.0, -0.25)], "t2m")
+    assert got_seam[0].value == 0.0
+    got_west = sample(ds_world, [Station("seam_w", 0.0, 359.74)], "t2m")
+    assert got_west[0].value == float(world_lons.size - 1)
+    got_east = sample(ds_world, [Station("seam_e", 0.0, 359.76)], "t2m")
+    assert got_east[0].value == 0.0
+
+    # World grid with a seam gap (lons 0.5, 1.5, ..., 358.5; step 1.0, half-step 0.5).
+    gap_lons = np.arange(0.5, 359.0, 1.0, dtype=np.float64)
+    gap_vals = np.arange(gap_lons.size, dtype=np.float64)[None, None, None, :].repeat(2, axis=2)
+    ds_gap = _make_grid(
+        leads=np.array([0], dtype="timedelta64[h]"),
+        lats=np.array([37.0, 38.0], dtype=np.float64),
+        lons=gap_lons,
+        values=gap_vals,
+    )
+    # Exactly half a step beyond outermost points across 0/360 seam: 0.0 (and 360.0) -> 0.5;
+    # 359.0 (and -1.0) -> 358.5.
+    assert sample(ds_gap, [Station("zero", 37.0, 0.0)], "t2m")[0].value == 0.0
+    assert sample(ds_gap, [Station("full", 37.0, 360.0)], "t2m")[0].value == 0.0
+    assert sample(ds_gap, [Station("high", 37.0, 359.0)], "t2m")[0].value == float(
+        gap_lons.size - 1
+    )
+    assert sample(ds_gap, [Station("neg", 37.0, -1.0)], "t2m")[0].value == float(gap_lons.size - 1)
+    # Slightly farther across the 0/360 seam is refused.
+    for bad_seam_lon in (359.9999, -0.0001, 359.0001, -0.9999, 359.5, -0.5):
+        with pytest.raises(ValueError, match="outside the grid on lon"):
+            sample(ds_gap, [Station("gap", 37.0, bad_seam_lon)], "t2m")
+
+
+def test_to_predictions_issued_at_for_several_delays() -> None:
+    """E2: to_predictions sets issued_at to init_at plus delay_hours across several delays."""
+    t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    t0_ist = t0.astimezone(ist)
+    samples = [
+        Sample("s1", t0, t0 + timedelta(hours=12), 12, 5.0),
+        Sample("s2", t0_ist, t0 + timedelta(hours=18), 18, 7.5),
+    ]
+    clusters = {"2024-08-01": "day:2024-08-01"}
+
+    for delay in (0, 3, 6, 12):
+        pset = to_predictions(
+            samples,
+            arm="earth2",
+            units="m/s",
+            run_id=f"run-d{delay}",
+            namespace="e2",
+            delay_hours=delay,
+            clusters=clusters,
+            synthetic=True,
+        )
+        expected_issued = t0 + timedelta(hours=delay)
+        assert pset.table.to_pydict()["issued_at"] == [expected_issued, expected_issued]
+
+
+def test_to_predictions_refuses_delay_longer_than_lead_whole() -> None:
+    """E2: to_predictions refuses the whole call when any sample has lead shorter than delay."""
+    t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
+    clusters = {"2024-08-01": "day:2024-08-01"}
+    mixed_samples = [
+        Sample("s_ok", t0, t0 + timedelta(hours=12), 12, 4.0),
+        Sample("s_short", t0, t0 + timedelta(hours=3), 3, 6.0),
+    ]
+    with pytest.raises(FormatError):
+        to_predictions(
+            mixed_samples,
+            arm="earth2",
+            units="m/s",
+            run_id="run-1",
+            namespace="e2",
+            delay_hours=4,
+            clusters=clusters,
+            synthetic=False,
+        )
+    with pytest.raises(FormatError):
+        to_predictions(
+            [Sample("s0", t0, t0, 0, 1.0)],
+            arm="earth2",
+            units="m/s",
+            run_id="run-1",
+            namespace="e2",
+            delay_hours=1,
+            clusters=clusters,
+            synthetic=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_delay",
+    [-1, -24, True, False, 0.0, 3.5, "3", None, 10**12],
+)
+def test_to_predictions_refuses_bad_delay_hours(bad_delay: Any) -> None:
+    """E2: to_predictions refuses negative, bool, non-int, or out-of-range delay_hours values."""
+    t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
+    good = [Sample("s1", t0, t0 + timedelta(hours=6), 6, 3.0)]
+    with pytest.raises(ValueError):
+        to_predictions(
+            good,
+            arm="earth2",
+            units="m/s",
+            run_id="run-1",
+            namespace="e2",
+            delay_hours=bad_delay,
+            clusters={"2024-08-01": "day:2024-08-01"},
+            synthetic=False,
+        )
+
+
+def test_valid_at_with_seconds_refused_by_unit_id_and_to_predictions() -> None:
+    """E2: unit_id and to_predictions refuse any valid_at timestamp not on a whole minute."""
+    t_sec = datetime(2024, 8, 1, 6, 0, 30, tzinfo=UTC)
+    t_us = datetime(2024, 8, 1, 6, 0, 0, 500, tzinfo=UTC)
+    for bad_dt in (t_sec, t_us):
+        with pytest.raises(ValueError, match="whole minute"):
+            unit_id("e2", "s1", bad_dt, 6)
+
+    # Even when produced by sample() from a whole-second time axis, to_predictions refuses it.
+    ds = _make_grid(
+        times=np.array(["2024-08-01T00:00:30"], dtype="datetime64[s]"),
+        leads=np.array([6], dtype="timedelta64[h]"),
+    )
+    sampled = sample(ds, [Station("s1", 37.0, 237.0)], "t2m")
+    assert sampled[0].valid_at == t_sec
+    with pytest.raises(ValueError, match="whole minute"):
+        to_predictions(
+            sampled,
+            arm="earth2",
+            units="m/s",
+            run_id="run-1",
+            namespace="e2",
+            delay_hours=0,
+            clusters={"2024-08-01": "day:2024-08-01"},
+            synthetic=False,
+        )
