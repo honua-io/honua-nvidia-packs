@@ -10,9 +10,11 @@ total_ceiling = 2500
 "earth2.py" = 300
 "gym.py" = 250
 "gym_server.py" = 120
+"fire_weather.py" = 260
+"engine.py" = 100
 
 [active]
-modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_server.py"]
+modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_server.py", "fire_weather.py", "engine.py"]
 
 [api]
 "__init__.py" = ["__version__"]
@@ -24,6 +26,8 @@ modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_s
 "earth2.py" = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
 "gym.py" = ["TASK_SCHEMA", "ORDER", "Task", "Call", "Score", "load_tasks", "read_response", "score"]
 "gym_server.py" = ["SCORED_AT", "FireVerifyRequest", "FireVerifier", "FireResourcesServerConfig", "FireResourcesServer", "VERIFIER_FIXTURE"]
+"fire_weather.py" = ["REQUEST_SCHEMA", "MODEL_CARD", "SOURCE", "STEP_HOURS", "MODEL_VARIABLES", "UNITS", "ARTIFACTS", "WEIGHTS_INPUT", "Request", "Forecast", "Engine", "parse_request", "run", "execute"]
+"engine.py" = ["Earth2Engine", "load_engine"]
 
 [constants]
 
@@ -33,6 +37,14 @@ GKB_SCHEMA = "1.0"
 
 [constants."gym.py"]
 TASK_SCHEMA = "honua.fire-gym-task/v1"
+
+[constants."fire_weather.py"]
+REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
+MODEL_CARD = "fourcastnet3"
+SOURCE = "era5"
+STEP_HOURS = 6
+WEIGHTS_INPUT = "model_weights"
+ARTIFACTS = ["predictions.parquet", "plan.json", "record.json"]
 
 [data]
 [data.files]
@@ -85,7 +97,7 @@ value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
 
 [rule_tags]
 rules = 13
-other = ["SEAM", "TOOL", "JOB", "GKB", "E2", "GYM"]
+other = ["SEAM", "TOOL", "JOB", "GKB", "E2", "GYM", "PACK"]
 
 [no_fallback]
 calls = [

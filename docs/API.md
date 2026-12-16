@@ -1,9 +1,9 @@
 # honua-nvidia-packs: what to build
 
-Version 9 (stages 7a, 7c, 7b, 9a, 7d, 9b and 7e). Text marked **(v9)** is new or changed since version 8; **(v8)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 10 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e and 8b). Text marked **(v10)** is new or changed since version 9; **(v9)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
-their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
+their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
 GeoNeMo knowledge base (stage 7c), the Earth-2 adapter's sampling (stage 7b), and the scoring of an agent's session (stage 9a). The code that starts a model on a GPU
 comes in stage 8, where it can be run, and is not to be started.
 
@@ -18,6 +18,8 @@ src/honua_nvidia/gkb.py           entries for the GeoNeMo knowledge base        
 src/honua_nvidia/earth2.py        model output taken at stations, as predictions    (v4)
 src/honua_nvidia/gym.py           the score of an agent's session                   (v5)
 src/honua_nvidia/gym_server.py    the NeMo Gym resources server around it           (v7)
+src/honua_nvidia/fire_weather.py  the fire-weather pack the server's harness calls   (v10)
+src/honua_nvidia/engine.py        FourCastNet 3 through earth2studio                 (v10)
 src/honua_nvidia/data/gkb/        the claim schema and its manifest, of the standard (v4: listed)
 src/honua_nvidia/data/gym/        the tasks, of the standard                        (v5)
 tests/claims_allow.toml           backing for numbers in your text
@@ -353,7 +355,7 @@ NeMo Gym (the package `nemo-gym`, Apache-2.0) runs an agent on tasks and asks a 
 finished session. This module is that server for `gym.py`: it adds no judgement of its own. Ceiling 120 lines. It is the
 only module that imports `nemo_gym`.
 
-`pyproject.toml`: the extra `gym` holds `nemo-gym>=0.7,<0.8`. Every check of this repository now runs in one environment,
+`pyproject.toml`: the extra `gym` holds `nemo-gym>=0.7,<0.8` **(v10: with the marker stated at the top of this file)**. Every check of this repository now runs in one environment,
 `uv sync --extra dev --extra gym`, on Python 3.14. **(v9)** The ruff target is `py311`, so no syntax newer than Python 3.11 is used (`except (ValueError, OSError):` keeps its brackets). A second check runs on the oldest Python: `uv sync --extra dev --frozen --python 3.11`, then `uv run --python 3.11 pytest -q --ignore=tests/test_gym_server.py` passes with nothing skipped, and there `import honua_nvidia.earth2, honua_nvidia.gkb, honua_nvidia.gym, honua_nvidia.contract` works while `nemo_gym` is absent. mypy gets one override more, for
 `nemo_gym` and `nemo_gym.*` with `ignore_missing_imports` (the package ships no type marker); the three classes below
 subclass its untyped classes and carry the three allowed `# type: ignore[misc]`. honua-fire now ships its type marker:
@@ -403,3 +405,113 @@ the module's own file. One warning of a package NeMo Gym brings with it may be s
 ## Changes in version 9
 
 Stage 7e. Python `>=3.11,<3.15` again; the extra `gym` only on Python 3.14 or later; ruff target `py311`; a second check on Python 3.11. No module changes but one line of gym.py, back to its bracketed form.
+
+## fire_weather.py (the fire-weather pack; tag PACK) **(v10)**
+
+The first pack: one FourCastNet 3 forecast, taken at stations, handed over as the three files honua-fire's steps
+`check-fit` and `evaluate` read. On Honua Server the harness calls `execute(context)`; the module is baked into the worker
+image. It runs no check and judges nothing: that is honua-fire's part. It imports `honua_fire`, `xarray`, `numpy`,
+this package and the standard library; never `torch` or `earth2studio` (engine.py does). Ceiling 260 lines.
+
+```python
+REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
+MODEL_CARD = "fourcastnet3"; SOURCE = "era5"; STEP_HOURS = 6; WEIGHTS_INPUT = "model_weights"
+MODEL_VARIABLES = {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}      # what is asked of the model for each scored variable
+UNITS = {"t2m": "K", "ws10m": "m s-1"}
+ARTIFACTS = ("predictions.parquet", "plan.json", "record.json")
+
+class Request:      # frozen dataclass
+    run_id: str; arm: str; namespace: str; variable: str; init_at: datetime; lead_hours: tuple[int, ...]
+    stations: tuple[Station, ...]; clusters: dict[str, str]; delay_hours: int; seed: int
+class Forecast:     data: xr.Dataset; input_digest: str; device: str          # frozen dataclass
+class Engine(Protocol):
+    def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast: ...
+
+def parse_request(params: Mapping[str, object]) -> Request
+def run(context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]) -> GpResult
+def execute(context: GpContext) -> GpResult
+```
+
+`parse_request` reads `params["request"]`, a JSON text (the server hands parameters over as strings). The document has
+exactly the keys `schema` (equal to `REQUEST_SCHEMA`), `run_id`, `arm`, `namespace`, `variable`, `init_at`,
+`lead_hours`, `stations`, `clusters`, `delay_hours`, `seed`. It refuses, with `ValueError`: a missing or unknown key; a
+`variable` that is not a key of `UNITS`; an `init_at` that is not an ISO time with offset zero on a whole hour that
+is a multiple of `STEP_HOURS`; `lead_hours` that is empty, repeats a value, or holds a value that is not a positive
+`int` multiple of `STEP_HOURS` (a `bool` is refused); `stations` that is not a non-empty list of objects with exactly
+`id`, `lat`, `lon` (what `Station` refuses is refused); `clusters` that is not an object of text to text; a
+`delay_hours` or `seed` that is not a non-negative `int`; a `run_id` or `arm` that is empty. Other keys of `params`
+(the server's own, `aoi_geojson` for one) are not read. Lead hours are stored sorted.
+
+`run`, in this order, building everything before it writes anything:
+
+1. `parse_request(context.params)`; `context.cancellation.raise_if_cancelled()`; `started = clock()`.
+2. `engine.forecast(init_at, max(lead_hours) // STEP_HOURS, seed)`. The data must hold every variable of
+   `MODEL_VARIABLES[variable]`; `input_digest` must be 64 lower-case hex characters; else `ValueError`.
+3. For `ws10m`, `earth2.wind_speed`. Then `earth2.sample(data, stations, variable)`, of which the samples whose
+   `lead_hours` was asked for are kept, in their order. A lead asked for that the data does not hold is a `ValueError`.
+4. `earth2.to_predictions(samples, arm=..., units=UNITS[variable], run_id=..., namespace=..., delay_hours=...,
+   clusters=..., synthetic=False)`.
+5. The plan: `RunPlan(model_card=MODEL_CARD, model_inputs=(SOURCE,), input_sources=(SOURCE,),
+   variables=MODEL_VARIABLES[variable], area=<the smallest Area holding every station, longitudes brought into -180
+   to 180>, lead_hours=..., valid_from=<earliest valid_at>, valid_to=<latest>)`.
+6. `finished = clock()`. The record: `RunRecord(schema_version=RUN_SCHEMA, run_id, plan, started_at, finished_at,
+   code_version=honua_nvidia.__version__, code_digest=<SHA-256 of this module's own file>, weights_sha256=<given>,
+   weights_licence="apache-2.0", fitted=False, label_version=None, folds=(Fold(scored=<the cluster ids of the
+   predictions, sorted>, fitted_on=(), labels_until=None),), inputs=(InputUse(source=SOURCE, data_from=init_at,
+   data_to=init_at, latest_offset_hours=float(-delay_hours), digest=input_digest),), seed, device=<the forecast's>,
+   synthetic=False, cost=None)`.
+7. Write `predictions.parquet` (`write_predictions`), `plan.json` and `record.json` (`canonical_json(model_dump(
+   mode="json"))` and a newline) into `context.workdir`, register each with `context.output.add_artifact` under its
+   name in the order of `ARTIFACTS`, report progress 100, and return `GpResult.succeeded()` with a message naming the
+   number of predictions.
+
+A `ValueError` (honua-fire's `FormatError` is one) raised in steps 1 to 6 is returned as `GpResult.failed(<its text>)`:
+no file is written and no artifact registered. `JobCancelled` and every other exception pass through to the harness.
+Nothing is filled in, clipped or dropped; `weights_sha256` that is not 64 lower-case hex characters is refused before
+the engine is called. `clock` must return a time with offset zero.
+
+`execute(context)` is the entry point the lock names (`honua_nvidia.fire_weather:execute`). It takes the weights file
+`context.inputs[WEIGHTS_INPUT]` (absent: `GpResult.failed`), computes its SHA-256 with `honua_fire.policy.file_sha256`,
+builds the engine with `engine.load_engine(weights, context.workdir)` (imported inside the function), and returns
+`run(context, engine, weights_sha256=..., clock=<now in UTC>)`. It is the one function of this module the offline
+tests do not run to the end; they check that it fails cleanly without weights.
+
+Tests (tag PACK) use a made-up engine that returns a small `xr.Dataset` on a 0.25 degree grid: the three files load
+with honua-fire (`read_predictions`, `load_run_plan`, `load_run_record`); `honua_fire.fit` passes the plan against the
+shipped card `fourcastnet3` for a contract in the card's reach; every refusal above; the same request and engine give
+the same three files byte for byte under a fixed clock; a cancelled token raises before the engine is called.
+
+## engine.py (FourCastNet 3 through earth2studio; tag PACK) **(v10)**
+
+The only module that imports `torch` and `earth2studio`, and only inside its functions, so that importing it needs
+neither. The package does not declare them: the worker image installs `earth2studio[fcn3]` 1.0.x and a `torch` build
+for its GPU, pinned there. mypy gets one override for `earth2studio`, `earth2studio.*`, `torch` with
+`ignore_missing_imports`. Ceiling 100 lines. It cannot run in the offline checks; it is run on the GPU in stage 8.
+
+```python
+class Earth2Engine:     # implements fire_weather.Engine
+    def __init__(self, model: Any, source: Any, device: str) -> None
+    def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast
+def load_engine(weights: Path, workdir: Path) -> Earth2Engine
+```
+
+`load_engine`: `weights` is one tar file holding the model package of the card's publisher (the files of
+`hf://nvidia/fourcastnet3` at the commit earth2studio 1.0 pins). It is unpacked into `workdir / "model"` with
+`tarfile.extractall(..., filter="data")`, which refuses links and paths that leave the folder; the folder must not
+exist before. Then `FCN3.load_model(Package(str(folder)))`, the source `earth2studio.data.ARCO()`, and the device
+`"cuda"` (no GPU: `RuntimeError`; this pack does not run a 0.25 degree global model on a CPU).
+
+`forecast`: `model.set_rng(seed)`; the source is wrapped so that the SHA-256 of the bytes of every array it returns
+(`numpy.ascontiguousarray(values).tobytes()`, in the order asked) goes into one digest, the `input_digest`; then
+`earth2studio.run.deterministic([init_at], nsteps, model, wrapped_source, XarrayBackend(), output_coords={"variable":
+<every variable any entry of MODEL_VARIABLES names>})`; the backend's dataset is returned with its dimensions as
+earth2.py expects them (`time`, `lead_time`, `lat`, `lon`; a further dimension of size one, such as an ensemble of
+one, is dropped by selection, never by averaging; of any other size it is a `ValueError`).
+
+Offline tests (tag PACK) call `Earth2Engine` with a made-up model and source only where no `torch` is needed: the
+digest of the wrapped source on known arrays, and `load_engine` refusing an existing folder and a tar with a path
+that leaves it.
+
+## Changes in version 10
+
+Stage 8b: the modules `fire_weather.py` and `engine.py`, the tag PACK. The package declares no new dependency.
