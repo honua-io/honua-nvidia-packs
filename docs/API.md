@@ -1,10 +1,11 @@
 # honua-nvidia-packs: what to build
 
-Version 3 (stages 7a and 7c). Text marked **(v3)** is new or changed since version 2; **(v2)** marks what version 2 brought. This file belongs to the outside checker. Commit it unchanged.
+Version 4 (stages 7a, 7c and 7b). Text marked **(v4)** is new or changed since version 3; **(v3)** and **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
-their output to `honua-fire` as plain files. Stage 7a builds the frame and one module, the job contract. The Earth-2
-adapter and the GeoNeMo files come in later stages and are not to be started.
+their output to `honua-fire` as plain files. **(v4)** It holds three modules: the job contract (stage 7a), entries for the
+GeoNeMo knowledge base (stage 7c), and the Earth-2 adapter's sampling (stage 7b). The code that starts a model on a GPU
+comes in stage 8, where it can be run, and is not to be started.
 
 ## Layout
 
@@ -13,15 +14,19 @@ AGENTS.md  LICENSE  README.md  pyproject.toml  uv.lock  .gitignore
 docs/API.md
 src/honua_nvidia/__init__.py      __version__ and nothing else
 src/honua_nvidia/contract.py      the job contract
+src/honua_nvidia/gkb.py           entries for the GeoNeMo knowledge base            (v4: listed)
+src/honua_nvidia/earth2.py        model output taken at stations, as predictions    (v4)
+src/honua_nvidia/data/gkb/        the claim schema and its manifest, of the standard (v4: listed)
+tests/claims_allow.toml           backing for numbers in your text
 tests/standard/                   the checker's files
 tests/test_*.py                   your tests
 ```
 
 Nothing else is tracked. Everything that was in the repository before is kept at the tag `archive-2026-12-14-czu`.
 
-`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python 3.11 or later as in `honua-fire` **(v2)**, licence Apache-2.0,
-build backend hatchling, the wheel holds the package `honua_nvidia`. The only runtime dependency is `honua-fire`,
-taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
+`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python `>=3.11,<3.15`, the range of earth2studio **(v4)**, licence Apache-2.0,
+build backend hatchling, the wheel holds the package `honua_nvidia`. The runtime dependencies are `honua-fire`, `xarray` and `numpy` **(v4: the last two, approved by the owner)**;
+`honua-fire` is taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
 `pytest`, `ruff` and `mypy`. There is no script entry. The ruff and mypy settings are those of `honua-fire`
 (`mypy` strict on `src/honua_nvidia`). **(v2)** The lock file is made for Linux only, the one platform these adapters
 run on: `[tool.uv]` holds `environments = ["sys_platform == 'linux'"]`. No ruff rule is switched off for a file and no
@@ -181,3 +186,63 @@ carries both.
 
 Stage 7c: the module `gkb.py`, its two data files, the rule tag `GKB`. `contract.py` and `__init__.py` do not change.
 The three tests owed from stage 7a are added in this stage.
+
+## earth2.py (model output taken at stations; tag E2) **(v4)**
+
+Earth-2 models give their output as one array per variable on a latitude-longitude grid, with a forecast start time and a
+lead time (earth2studio 1.0.0: an `xarray.Dataset` with the dimensions `time`, `lead_time`, `lat`, `lon`). The scoring is
+honua-fire's and it works on stations. This module takes the grid values at stations and writes them as a honua-fire
+prediction set. It starts no model, reads no file and uses no network; it imports `xarray`, `numpy`, `honua_fire` and
+the standard library only. Ceiling 300 lines.
+
+```python
+class Station:   id: str; lat: float; lon: float                                         # frozen dataclass
+class Sample:    station: str; issued_at: datetime; valid_at: datetime; lead_hours: int; value: float   # frozen dataclass
+
+def unit_id(namespace: str, station: str, valid_at: datetime, lead_hours: int) -> str
+def wind_speed(data: xr.Dataset, *, u: str = "u10m", v: str = "v10m", name: str = "ws10m") -> xr.Dataset
+def sample(data: xr.Dataset, stations: Sequence[Station], variable: str) -> tuple[Sample, ...]
+def to_predictions(samples: Sequence[Sample], *, arm: str, units: str, run_id: str, namespace: str,
+                   clusters: Mapping[str, str], synthetic: bool) -> PredictionSet
+```
+
+`Station` refuses, with `ValueError`: an `id` that is not a string matching `^[a-z0-9][a-z0-9_]{0,63}$`; a `lat` or `lon`
+that is not a finite `int` or `float` (a `bool` is refused); a `lat` outside -90 to 90; a `lon` outside -180 to 360. It
+stores both as floats.
+
+`unit_id` is `<namespace>:<station>@<valid_at in UTC as YYYYMMDDTHHMMZ>/f<lead_hours, three digits>`. One station at one
+valid time is a different unit at each lead time.
+
+`sample` takes the value of the nearest grid point, and nothing else: no interpolation, no averaging, no filling.
+
+- The variable's dimensions must be exactly `time`, `lead_time`, `lat`, `lon`, in any order. Another dimension (an
+  ensemble, a batch) is refused: this stage handles one forecast per start time.
+- `time` is a `datetime64` axis of whole seconds and `lead_time` a `timedelta64` axis of whole hours, not negative; both
+  non-empty, without a missing or repeated value. `issued_at` is the `time`, `valid_at` is `time` plus `lead_time`, both in UTC.
+- `lat` and `lon` are numeric, finite, with at least two values, strictly rising or strictly falling. `lat` lies within
+  -90 to 90, `lon` within -180 to 360 and spans less than 360.
+- The nearest latitude is the one with the smallest absolute difference. The nearest longitude is the one with the
+  smallest difference on the circle (a station at -122.38 and a grid value of 237.5 are 0.12 apart). Of two equally near
+  values the one with the lower index is taken.
+- A station is outside the grid, and refused, when its nearest latitude or longitude is farther away than the largest
+  step of that axis.
+- A value that is not finite is refused. So are an empty list of stations, two stations with one `id`, a `data` that is
+  not a `Dataset`, and a variable it does not hold. Every refusal is a `ValueError` and nothing is returned.
+- The result is ordered by station id, then `issued_at`, then `lead_hours`. Values are Python floats of the stored value.
+
+`wind_speed` returns a new `Dataset` with one more variable, `numpy.hypot` of the two named components. It refuses a
+component that is absent, components with different dimensions, and a `name` that exists.
+
+`to_predictions` builds the prediction set with `honua_fire.predictions.make_predictions`, with the column `issued_at`.
+The unit id is `unit_id(namespace, sample.station, sample.valid_at, sample.lead_hours)`. The cluster id is
+`clusters[<the valid date in UTC as YYYY-MM-DD>]`: the study states which days belong together, the module does not
+guess. It refuses an empty list of samples, a date that `clusters` does not hold, and a `namespace` that does not match
+`^[a-z][a-z0-9_]*$`; everything else is refused by honua-fire, whose `FormatError` is a `ValueError` and passes through.
+No argument has a default.
+
+## Changes in version 4
+
+Stage 7b: the module `earth2.py`, the rule tag `E2`, the dependencies `xarray` and `numpy`, the Python range. The top of
+this file now names all three modules. gkb.py: no change of behaviour; its text "reads the bundle file once" means it
+reads the file's bytes once and replays the same path. The lock file may be made with the package index reachable
+(`uv lock`), once; every other command runs with no network.

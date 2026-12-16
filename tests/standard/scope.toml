@@ -7,9 +7,10 @@ total_ceiling = 2500
 "__init__.py" = 40
 "contract.py" = 260
 "gkb.py" = 220
+"earth2.py" = 300
 
 [active]
-modules = ["__init__.py", "contract.py", "gkb.py"]
+modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py"]
 
 [api]
 "__init__.py" = ["__version__"]
@@ -18,6 +19,7 @@ modules = ["__init__.py", "contract.py", "gkb.py"]
   "CancellationToken", "JobCancelled", "GpContext", "local_context",
 ]
 "gkb.py" = ["CLAIM_NAMESPACE", "GKB_SCHEMA", "claim_extension", "claim_artifact"]
+"earth2.py" = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
 
 [constants]
 
@@ -40,7 +42,7 @@ max_inline_suppressions = 3
 mypy_override_keys = ["module", "ignore_missing_imports"]
 
 [dependencies]
-allowed = ["honua-fire", "pytest", "ruff", "mypy"]
+allowed = ["honua-fire", "xarray", "numpy", "pytest", "ruff", "mypy"]
 
 [imports]
 forbidden = [
@@ -74,7 +76,7 @@ value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
 
 [rule_tags]
 rules = 13
-other = ["SEAM", "TOOL", "JOB", "GKB"]
+other = ["SEAM", "TOOL", "JOB", "GKB", "E2"]
 
 [no_fallback]
 calls = [
