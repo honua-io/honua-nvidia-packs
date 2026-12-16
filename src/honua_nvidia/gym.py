@@ -172,7 +172,7 @@ def _check_answer_report(session: steps.Session, final_text: str, bundle_out: ob
         with answer_path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(final_text)
         outcome = steps.check_report(session, answer_name, [bundle_out])
-    except ValueError, OSError:
+    except (ValueError, OSError):
         return False
     return not bool(outcome.findings)
 
