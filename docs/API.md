@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 5 (stages 7a, 7c, 7b and 9a). Text marked **(v5)** is new or changed since version 4; **(v4)**, **(v3)** and **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 6 (stages 7a, 7c, 7b, 9a and 7d). Text marked **(v6)** is new or changed since version 5; **(v5)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
@@ -178,7 +178,8 @@ YAML). The keys, in this order:
 `claim_extension` returns exactly the keys of the schema file, taken from the claim (`claim_schema` is its
 `schema_version`; `verdict`, `metric`, `rule`, each stamp and each check status as their string values; `checks` as a list
 of `{"check", "status"}`) and from the receipt (`bundle_sha256`, `evidence_level`), with `honua_fire_version`. It refuses
-a receipt with a problem or without a level.
+a receipt with a problem, **(v6)** a receipt whose level is not `L2_RECOMPUTED`, and a receipt whose `run_id`,
+`contract_digest` or `verdict` is not the claim's: an extension is built only from a recomputed receipt of that very claim.
 
 Data files, written by the checker, commit unchanged: `data/gkb/honua.fire-claim-v1.schema.json` (the JSON Schema of the
 extension) and `data/gkb/manifest.yaml` (GeoNeMo's registry form, with the digest of the schema's compact JSON). The wheel
@@ -199,12 +200,12 @@ the standard library only. Ceiling 300 lines.
 
 ```python
 class Station:   id: str; lat: float; lon: float                                         # frozen dataclass
-class Sample:    station: str; issued_at: datetime; valid_at: datetime; lead_hours: int; value: float   # frozen dataclass
+class Sample:    station: str; init_at: datetime; valid_at: datetime; lead_hours: int; value: float     # frozen dataclass (v6: init_at)
 
 def unit_id(namespace: str, station: str, valid_at: datetime, lead_hours: int) -> str
 def wind_speed(data: xr.Dataset, *, u: str = "u10m", v: str = "v10m", name: str = "ws10m") -> xr.Dataset
 def sample(data: xr.Dataset, stations: Sequence[Station], variable: str) -> tuple[Sample, ...]
-def to_predictions(samples: Sequence[Sample], *, arm: str, units: str, run_id: str, namespace: str,
+def to_predictions(samples: Sequence[Sample], *, arm: str, units: str, run_id: str, namespace: str, delay_hours: int,
                    clusters: Mapping[str, str], synthetic: bool) -> PredictionSet
 ```
 
@@ -212,7 +213,8 @@ def to_predictions(samples: Sequence[Sample], *, arm: str, units: str, run_id: s
 that is not a finite `int` or `float` (a `bool` is refused); a `lat` outside -90 to 90; a `lon` outside -180 to 360. It
 stores both as floats.
 
-`unit_id` is `<namespace>:<station>@<valid_at in UTC as YYYYMMDDTHHMMZ>/f<lead_hours, three digits>`. One station at one
+`unit_id` is `<namespace>:<station>@<valid_at in UTC as YYYYMMDDTHHMMZ>/f<lead_hours, three digits>`. **(v6)** A `valid_at`
+not on a whole minute is refused, so that two times never share one id. One station at one
 valid time is a different unit at each lead time.
 
 `sample` takes the value of the nearest grid point, and nothing else: no interpolation, no averaging, no filling.
@@ -220,22 +222,29 @@ valid time is a different unit at each lead time.
 - The variable's dimensions must be exactly `time`, `lead_time`, `lat`, `lon`, in any order. Another dimension (an
   ensemble, a batch) is refused: this stage handles one forecast per start time.
 - `time` is a `datetime64` axis of whole seconds and `lead_time` a `timedelta64` axis of whole hours, not negative; both
-  non-empty, without a missing or repeated value. `issued_at` is the `time`, `valid_at` is `time` plus `lead_time`, both in UTC.
+  non-empty, without a missing or repeated value. **(v6)** `init_at` is the `time`, the start of the model run, and `valid_at` is `time` plus `lead_time`, both in UTC.
 - `lat` and `lon` are numeric, finite, with at least two values, strictly rising or strictly falling. `lat` lies within
-  -90 to 90, `lon` within -180 to 360 and spans less than 360.
+  -90 to 90, `lon` within -180 to 360 and spans less than 360. **(v6)** The steps of an axis are equal: an axis on which a
+  step differs from the first step by more than `1e-6` times the size of the first is refused. The step of the axis is
+  the size of its first step. (A grid with unequal steps, a Gaussian grid for one, is out of reach of this module.)
 - The nearest latitude is the one with the smallest absolute difference. The nearest longitude is the one with the
   smallest difference on the circle (a station at -122.38 and a grid value of 237.5 are 0.12 apart). Of two equally near
   values the one with the lower index is taken.
-- A station is outside the grid, and refused, when its nearest latitude or longitude is farther away than the largest
-  step of that axis.
+- **(v6)** A station is outside the grid, and refused, when its nearest latitude or longitude is farther away than
+  `0.5 * step * (1 + 1e-9)`: half a cell beyond the outermost points and no more. Version 5 allowed a whole largest step,
+  which on an uneven axis could be the far side of the planet.
 - A value that is not finite is refused. So are an empty list of stations, two stations with one `id`, a `data` that is
   not a `Dataset`, and a variable it does not hold. Every refusal is a `ValueError` and nothing is returned.
-- The result is ordered by station id, then `issued_at`, then `lead_hours`. Values are Python floats of the stored value.
+- The result is ordered by station id, then `init_at`, then `lead_hours`. Values are Python floats of the stored value.
 
 `wind_speed` returns a new `Dataset` with one more variable, `numpy.hypot` of the two named components. It refuses a
 component that is absent, components with different dimensions, and a `name` that exists.
 
 `to_predictions` builds the prediction set with `honua_fire.predictions.make_predictions`, with the column `issued_at`.
+**(v6)** A forecast is not available when its model run starts. `issued_at` is `sample.init_at` plus `delay_hours`, the
+time from the start of the run to the forecast being available, which the caller states from the source's own record:
+a non-negative `int` (a `bool` is refused). honua-fire refuses a prediction issued after its valid time, so samples
+whose lead is shorter than the delay make the whole call fail: the caller leaves them out knowingly.
 The unit id is `unit_id(namespace, sample.station, sample.valid_at, sample.lead_hours)`. The cluster id is
 `clusters[<the valid date in UTC as YYYY-MM-DD>]`: the study states which days belong together, the module does not
 guess. It refuses an empty list of samples, a date that `clusters` does not hold, and a `namespace` that does not match
@@ -322,3 +331,17 @@ Stage 9a: the module `gym.py`, the rule tag `GYM`, the data file `data/gym/tasks
 with no change of behaviour: only the values taken at stations must be finite; `wind_speed` asks for the same set of
 dimensions; `unit_id` refuses a namespace or station that does not match its pattern, a `valid_at` without a time zone
 and a `lead_hours` that is not a non-negative `int`; `Sample` checks nothing itself.
+
+## Changes in version 6
+
+Stage 7d, corrections after an outside review. Three rules of this file were wrong or too weak; the code followed them.
+
+earth2.py: equal steps are required and a station may lie at most half a step from its grid point; `Sample.issued_at` is
+renamed `init_at`, and `to_predictions` takes `delay_hours` and writes the time the forecast was available; `unit_id`
+refuses a time that is not on a whole minute. Not checked, and for the caller to see to: that the two wind components
+are in one unit, and that `units` names the unit of the values.
+
+gkb.py: `claim_extension` takes only a recomputed receipt of the claim it is given.
+
+gym.py, said more exactly, with no change of behaviour: `Score` is frozen; `read_response` refuses bytes and a mapping
+as `output` and checks every message; `NO_REPLAY` applies when any good `replay` reported problems.
