@@ -692,3 +692,65 @@ def test_to_predictions_refuses_direct_and_honua_fire_errors() -> None:
         to_predictions([Sample("s1", datetime(2024, 8, 1, 0, 0), t6, 6, 3.0)], **base)
     with pytest.raises(FormatError):
         to_predictions([Sample("s1", t0, t6, 6, float("nan"))], **base)
+
+
+def test_sample_refuses_nat_time_axis_as_missing() -> None:
+    """E2: sample refuses a time axis holding NaT specifically as missing values."""
+    st = Station("s1", 37.0, 237.0)
+    for bad_times in (
+        np.array(["2024-08-01T00:00:00", "NaT"], dtype="datetime64[s]"),
+        np.array(["NaT"], dtype="datetime64[s]"),
+    ):
+        ds = _make_grid(times=bad_times)
+        with pytest.raises(ValueError, match="missing"):
+            sample(ds, [st], "t2m")
+
+
+def test_sample_refuses_infinite_lat_and_lon_axes_as_non_finite() -> None:
+    """E2: sample refuses lat or lon axes holding infinite values specifically as non-finite."""
+    st = Station("s1", 37.0, 237.0)
+    for bad_lats in (np.array([37.0, np.inf]), np.array([-np.inf, 37.0])):
+        with pytest.raises(ValueError, match="finite"):
+            sample(_make_grid(lats=bad_lats), [st], "t2m")
+    for bad_lons in (np.array([237.0, np.inf]), np.array([-np.inf, 237.0])):
+        with pytest.raises(ValueError, match="finite"):
+            sample(_make_grid(lons=bad_lons), [st], "t2m")
+
+
+def test_sample_accepts_exact_lat_90_and_lon_360_axis_bounds() -> None:
+    """E2: sample accepts a lat axis reaching 90 and -90 and a lon axis reaching 360."""
+    times = np.array(["2024-08-01T00:00:00"], dtype="datetime64[s]")
+    leads = np.array([0], dtype="timedelta64[h]")
+    lats = np.array([-90.0, 90.0], dtype=np.float64)
+    lons = np.array([359.0, 360.0], dtype=np.float64)
+    vals = np.array([[[[11.0, 22.0], [33.0, 44.0]]]], dtype=np.float64)
+    ds = _make_grid(times=times, leads=leads, lats=lats, lons=lons, values=vals)
+    t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
+    got = sample(ds, [Station("north_360", 90.0, 360.0), Station("south_359", -90.0, 359.0)], "t2m")
+    assert got == (
+        Sample("north_360", t0, t0, 0, 44.0),
+        Sample("south_359", t0, t0, 0, 11.0),
+    )
+
+
+def test_to_predictions_refuses_non_mapping_clusters_containing_date_key() -> None:
+    """E2: to_predictions refuses non-mapping clusters even when it holds the valid date key."""
+    t0 = datetime(2024, 8, 1, 0, 0, tzinfo=UTC)
+    good = [Sample("s1", t0, t0, 0, 3.0)]
+    for bad_clusters in (
+        ["2024-08-01"],
+        ("2024-08-01",),
+        {"2024-08-01"},
+        "2024-08-01",
+        123,
+    ):
+        with pytest.raises(ValueError, match="mapping"):
+            to_predictions(
+                good,
+                arm="earth2",
+                units="m/s",
+                run_id="run-1",
+                namespace="e2",
+                clusters=bad_clusters,  # type: ignore[arg-type]
+                synthetic=False,
+            )
