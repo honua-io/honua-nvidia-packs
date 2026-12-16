@@ -1,0 +1,11 @@
+[[number]]
+file = "src/honua_nvidia/gkb.py"
+text = "1.0"
+cited = "GeoNeMo knowledge base artifact schema version constant in artifacts.py"
+where = "https://github.com/NVIDIA/GeoNeMo/blob/main/contracts/client/src/geonemo/client/artifacts.py"
+
+[[number]]
+file = "src/honua_nvidia/gkb.py"
+text = "0,127"
+cited = "GeoNeMo artifact_id and project_id maximum length pattern in artifacts.py"
+where = "https://github.com/NVIDIA/GeoNeMo/blob/main/contracts/client/src/geonemo/client/artifacts.py"
