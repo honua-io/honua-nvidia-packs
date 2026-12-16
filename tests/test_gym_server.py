@@ -98,7 +98,7 @@ def test_verify_raises_value_error_on_unknown_task_id() -> None:
 def test_verify_returns_bad_response_when_call_arguments_not_json_object(
     bad_arguments: str,
 ) -> None:
-    """GYM: verify returns zero reward and honua_fire:BAD_RESPONSE for non-object arguments."""
+    """GYM: verify returns zero reward and honua_fire:bad_response for non-object arguments."""
     cases = load_verifier_fixture(VERIFIER_FIXTURE.cases_path)
     base = next(c for c in cases if c.name == "follows-the-six-steps").request
     payload = copy.deepcopy(base)
@@ -108,7 +108,7 @@ def test_verify_returns_bad_response_when_call_arguments_not_json_object(
     resp = asyncio.run(FireVerifier().verify(req))
     assert isinstance(resp, BaseVerifyResponse)
     assert resp.reward == 0.0
-    assert resp.failure_kind == "honua_fire:BAD_RESPONSE"
+    assert resp.failure_kind == "honua_fire:bad_response"
     assert isinstance(resp.failure_reason, str) and resp.failure_reason.strip()
     assert resp.mask_sample is False
 

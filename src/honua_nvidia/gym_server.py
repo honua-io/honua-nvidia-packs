@@ -61,7 +61,7 @@ class FireVerifier:
             return BaseVerifyResponse(
                 **body.model_dump(),
                 reward=0.0,
-                failure_kind="honua_fire:BAD_RESPONSE",
+                failure_kind="honua_fire:bad_response",
                 failure_reason=str(exc),
             )
         with tempfile.TemporaryDirectory() as tmpdir:
