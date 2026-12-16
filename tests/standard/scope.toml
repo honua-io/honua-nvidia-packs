@@ -6,9 +6,10 @@ total_ceiling = 2500
 [ceilings]
 "__init__.py" = 40
 "contract.py" = 260
+"gkb.py" = 220
 
 [active]
-modules = ["__init__.py", "contract.py"]
+modules = ["__init__.py", "contract.py", "gkb.py"]
 
 [api]
 "__init__.py" = ["__version__"]
@@ -16,11 +17,18 @@ modules = ["__init__.py", "contract.py"]
   "GpStatus", "GpResult", "Artifact", "OutputSink", "OutputSizeExceeded", "ProgressReporter", "Logger",
   "CancellationToken", "JobCancelled", "GpContext", "local_context",
 ]
+"gkb.py" = ["CLAIM_NAMESPACE", "GKB_SCHEMA", "claim_extension", "claim_artifact"]
 
 [constants]
 
+[constants."gkb.py"]
+CLAIM_NAMESPACE = "honua.fire-claim/v1"
+GKB_SCHEMA = "1.0"
+
 [data]
 [data.files]
+"data/gkb/honua.fire-claim-v1.schema.json" = "8e24236b6d8bbf62b7c039e0c5c699a4e55034b5d4a56d62aa90832274f755a4"
+"data/gkb/manifest.yaml" = "74af1e1e2ca265c4be9dbfb3ef95806f4ea2c41bd15ce6b045862ab49c62d356"
 
 [tooling]
 line_length = 100
@@ -66,7 +74,7 @@ value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
 
 [rule_tags]
 rules = 13
-other = ["SEAM", "TOOL", "JOB"]
+other = ["SEAM", "TOOL", "JOB", "GKB"]
 
 [no_fallback]
 calls = [

@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 2 (stage 7a). Text marked **(v2)** is new or changed since version 1. This file belongs to the outside checker. Commit it unchanged.
+Version 3 (stages 7a and 7c). Text marked **(v3)** is new or changed since version 2; **(v2)** marks what version 2 brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. Stage 7a builds the frame and one module, the job contract. The Earth-2
@@ -86,3 +86,98 @@ the harness does that, and outside it the caller hands over local files.
 At most 25 lines: what the package is for (two sentences), that it depends on `honua-fire`, that stage 7a holds the
 job contract only, where the earlier content is kept (the tag), and the offline check command. No result number, no
 model-skill statement, and none of the words the wording lint lists.
+
+## gkb.py (entries for the GeoNeMo knowledge base; tag GKB) **(v3)**
+
+GeoNeMo keeps findings as Markdown with a YAML front matter and three headings, and lets a pack add its own structure
+under a namespaced key of `extensions`. This module turns one honua-fire evidence bundle into one such entry. It writes
+text and sends nothing: publishing is the caller's step, through GeoNeMo's own client or tool. Every sentence and number
+of the entry comes from the bundle or from honua-fire; the module adds none of its own but the one fixed sentence below.
+
+```python
+CLAIM_NAMESPACE = "honua.fire-claim/v1"
+GKB_SCHEMA = "1.0"
+
+def claim_extension(claim: Claim, receipt: Receipt) -> dict[str, object]
+def claim_artifact(bundle: Path, *, artifact_id: str, project_id: str, visibility: str, created_at: datetime,
+                   confidence: float, evidence_uri: str) -> str
+```
+
+`Claim` is `honua_fire.claims.Claim`, `Receipt` is `honua_fire.bundle.Receipt`. Ceiling 220 lines. The module imports
+`honua_fire`, the standard library and nothing else (no YAML package: the front matter is written as below).
+
+`claim_artifact` reads the bundle file once, replays it with `honua_fire.bundle.replay_bundle`, and takes the claim with
+`honua_fire.report.bundle_claim` from the same bytes. It refuses, with `ValueError`, and returns nothing:
+
+- a `bundle` that is not a `Path` to an existing file;
+- an `artifact_id` or `project_id` that is not a string matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`;
+- a `visibility` other than `private`, `shared` or `public`;
+- a `created_at` that is not a `datetime` with a time zone;
+- a `confidence` that is not an `int` or `float` from 0 to 1 (a `bool` is refused). There is no default: GeoNeMo requires
+  the field, honua-fire does not compute one, so the caller states it and the entry says so;
+- an `evidence_uri` that is not a non-empty string without white space;
+- a bundle whose replay receipt has any problem or a level other than `L2_RECOMPUTED` (a `BundleError` of honua-fire is
+  a `ValueError` and passes through);
+- `visibility` `public` for a claim that carries the stamp `SYNTHETIC`.
+
+The text returned, exactly (lines joined by a line feed, with one at the end):
+
+```
+---
+<the fourteen front-matter lines>
+---
+<empty>
+# <title>
+<empty>
+## Finding
+<empty>
+<the claim's wording, unchanged>
+<empty>
+## Evidence
+<empty>
+- Evidence bundle: <evidence_uri>
+- Bundle SHA-256: <receipt.bundle_sha256>
+- Evidence level: L2_RECOMPUTED
+- Contract digest: <claim.contract_digest>
+- Run: <claim.run_id>
+- Check <check>: <STATUS>            one line per check of the claim, in the claim's order
+<empty>
+## Limitations
+<empty>
+- <text>                             one line per item of claim.does_not_show, then per item of honua_fire.bundle.NOT_SHOWN
+- The confidence value was stated by the publisher of this entry. honua-fire did not compute it.
+```
+
+`<title>` is `<study_id>: <contract_id>: <VERDICT>`.
+
+A front-matter line is `<key>: <value>`, the value written with
+`json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(", ", ": "), allow_nan=False)` (JSON of this form is
+YAML). The keys, in this order:
+
+| Key | Value |
+|---|---|
+| `gkb_schema` | `"1.0"` |
+| `artifact_id`, then `document_type`, `kind` | the argument; `"finding"`; `"inference"` |
+| `project_id`, `visibility` | the arguments |
+| `title` | the title |
+| `summary` | the claim's wording |
+| `source` | `{"name": "honua-fire", "version": honua_fire.__version__}` |
+| `created_at` | the argument in UTC as `YYYY-MM-DDTHH:MM:SSZ` |
+| `confidence` | the argument as a float |
+| `tags` | `"honua-fire"`, the verdict in lower case, then each stamp in lower case, in the claim's order |
+| `evidence` | one item: `{"media_type": "application/zip", "role": "evidence-bundle", "sha256": <bundle_sha256>, "uri": <evidence_uri>}` |
+| `extensions` | `{CLAIM_NAMESPACE: claim_extension(claim, receipt)}` |
+
+`claim_extension` returns exactly the keys of the schema file, taken from the claim (`claim_schema` is its
+`schema_version`; `verdict`, `metric`, `rule`, each stamp and each check status as their string values; `checks` as a list
+of `{"check", "status"}`) and from the receipt (`bundle_sha256`, `evidence_level`), with `honua_fire_version`. It refuses
+a receipt with a problem or without a level.
+
+Data files, written by the checker, commit unchanged: `data/gkb/honua.fire-claim-v1.schema.json` (the JSON Schema of the
+extension) and `data/gkb/manifest.yaml` (GeoNeMo's registry form, with the digest of the schema's compact JSON). The wheel
+carries both.
+
+## Changes in version 3
+
+Stage 7c: the module `gkb.py`, its two data files, the rule tag `GKB`. `contract.py` and `__init__.py` do not change.
+The three tests owed from stage 7a are added in this stage.

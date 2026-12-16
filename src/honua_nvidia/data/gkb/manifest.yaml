@@ -1,0 +1,6 @@
+schema_registry: '1.0'
+extensions:
+- namespace: honua.fire-claim/v1
+  version: 1.0.0
+  schema: honua.fire-claim-v1.schema.json
+  sha256: fbe7e052b181e8b244e8880846fd30860a3af870d6d70bfb9f45a4eb3f36ed45

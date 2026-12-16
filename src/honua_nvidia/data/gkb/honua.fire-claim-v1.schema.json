@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "honua.fire-claim/v1",
+  "title": "A honua-fire claim, as stored in an evidence bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "claim_schema", "contract_digest", "contract_id", "study_id", "run_id", "question", "verdict", "stamps",
+    "candidate", "baseline", "metric", "units", "rule", "bar", "level", "effect", "interval_low", "interval_high",
+    "n_clusters", "checks", "bundle_sha256", "evidence_level", "honua_fire_version"
+  ],
+  "properties": {
+    "claim_schema": {"const": "honua.fire.claim.v2"},
+    "contract_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "contract_id": {"type": "string", "minLength": 1},
+    "study_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "question": {"type": "string", "minLength": 1},
+    "verdict": {"type": "string", "minLength": 1},
+    "stamps": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+    "candidate": {"type": "string", "minLength": 1},
+    "baseline": {"type": "string", "minLength": 1},
+    "metric": {"type": "string", "minLength": 1},
+    "units": {"type": "string"},
+    "rule": {"type": "string", "minLength": 1},
+    "bar": {"type": "number"},
+    "level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+    "effect": {"type": ["number", "null"]},
+    "interval_low": {"type": ["number", "null"]},
+    "interval_high": {"type": ["number", "null"]},
+    "n_clusters": {"type": ["integer", "null"], "minimum": 0},
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["check", "status"],
+        "properties": {"check": {"type": "string", "minLength": 1}, "status": {"type": "string", "minLength": 1}}
+      }
+    },
+    "bundle_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "evidence_level": {"const": "L2_RECOMPUTED"},
+    "honua_fire_version": {"type": "string", "minLength": 1}
+  }
+}
