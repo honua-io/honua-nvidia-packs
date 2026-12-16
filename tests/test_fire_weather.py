@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import sys
+import tarfile
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,7 @@ from honua_nvidia.fire_weather import (
     SOURCE,
     STEP_HOURS,
     UNITS,
+    WEIGHTS_INPUT,
     Forecast,
     execute,
     parse_request,
@@ -210,7 +213,9 @@ def test_parse_request_refuses_malformed_input(bad_params: Any) -> None:
         {"extra_key": 1},
         {"run_id": ""},
         {"run_id": "   "},
+        {"run_id": 123},
         {"arm": ""},
+        {"arm": 456},
         {"namespace": "BAD"},
         {"variable": "rh2m"},
         {"init_at": "2026-07-01T00:00:00"},
@@ -449,6 +454,28 @@ def test_run_refuses_non_utc_or_backwards_clock(tmp_path: Path) -> None:
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"run_id": 123},
+        {"arm": 456},
+    ],
+)
+def test_run_refuses_non_string_run_id_or_arm(tmp_path: Path, overrides: dict[str, Any]) -> None:
+    """PACK: run returns GpResult.failed and writes nothing when run_id or arm is a number."""
+    ctx = local_context(_params(**overrides), {}, tmp_path, max_total_bytes=10_000_000)
+    engine = _FakeEngine()
+
+    result = run(ctx, engine, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+
+    assert not result.ok
+    assert result.status == GpStatus.FAILED
+    assert result.message
+    assert engine.calls == []
+    assert list(tmp_path.iterdir()) == []
+    assert ctx.output.artifacts == ()
+
+
 def test_execute_fails_cleanly_without_weights_input(tmp_path: Path) -> None:
     """PACK: execute returns GpResult.failed cleanly when model_weights input is absent."""
     ctx = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
@@ -457,3 +484,20 @@ def test_execute_fails_cleanly_without_weights_input(tmp_path: Path) -> None:
     assert result.status == GpStatus.FAILED
     assert result.message and "model_weights" in result.message
     assert list(tmp_path.iterdir()) == []
+
+
+def test_execute_fails_cleanly_on_non_tar_weights_file(tmp_path: Path) -> None:
+    """PACK: execute fails cleanly on a non-tar model_weights file without importing torch."""
+    weights = tmp_path / "not_a_tar.bin"
+    weights.write_bytes(b"not a tar archive")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    ctx = local_context(_params(), {WEIGHTS_INPUT: weights}, workdir, max_total_bytes=10_000_000)
+
+    with pytest.raises(tarfile.ReadError):
+        execute(ctx)
+
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+    assert ctx.output.artifacts == ()
+    assert list(workdir.iterdir()) == []
