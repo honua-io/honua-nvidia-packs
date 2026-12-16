@@ -8,9 +8,10 @@ total_ceiling = 2500
 "contract.py" = 260
 "gkb.py" = 220
 "earth2.py" = 300
+"gym.py" = 250
 
 [active]
-modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py"]
+modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py"]
 
 [api]
 "__init__.py" = ["__version__"]
@@ -20,6 +21,7 @@ modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py"]
 ]
 "gkb.py" = ["CLAIM_NAMESPACE", "GKB_SCHEMA", "claim_extension", "claim_artifact"]
 "earth2.py" = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
+"gym.py" = ["TASK_SCHEMA", "ORDER", "Task", "Call", "Score", "load_tasks", "read_response", "score"]
 
 [constants]
 
@@ -27,10 +29,14 @@ modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py"]
 CLAIM_NAMESPACE = "honua.fire-claim/v1"
 GKB_SCHEMA = "1.0"
 
+[constants."gym.py"]
+TASK_SCHEMA = "honua.fire-gym-task/v1"
+
 [data]
 [data.files]
 "data/gkb/honua.fire-claim-v1.schema.json" = "8e24236b6d8bbf62b7c039e0c5c699a4e55034b5d4a56d62aa90832274f755a4"
 "data/gkb/manifest.yaml" = "74af1e1e2ca265c4be9dbfb3ef95806f4ea2c41bd15ce6b045862ab49c62d356"
+"data/gym/tasks.json" = "998d7c7a90b23aa679f51e3919430b93288d5bb560fe4342845febec94194919"
 
 [tooling]
 line_length = 100
@@ -76,7 +82,7 @@ value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
 
 [rule_tags]
 rules = 13
-other = ["SEAM", "TOOL", "JOB", "GKB", "E2"]
+other = ["SEAM", "TOOL", "JOB", "GKB", "E2", "GYM"]
 
 [no_fallback]
 calls = [

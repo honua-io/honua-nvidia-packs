@@ -1,10 +1,10 @@
 # honua-nvidia-packs: what to build
 
-Version 4 (stages 7a, 7c and 7b). Text marked **(v4)** is new or changed since version 3; **(v3)** and **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 5 (stages 7a, 7c, 7b and 9a). Text marked **(v5)** is new or changed since version 4; **(v4)**, **(v3)** and **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
-their output to `honua-fire` as plain files. **(v4)** It holds three modules: the job contract (stage 7a), entries for the
-GeoNeMo knowledge base (stage 7c), and the Earth-2 adapter's sampling (stage 7b). The code that starts a model on a GPU
+their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
+GeoNeMo knowledge base (stage 7c), the Earth-2 adapter's sampling (stage 7b), and the scoring of an agent's session (stage 9a). The code that starts a model on a GPU
 comes in stage 8, where it can be run, and is not to be started.
 
 ## Layout
@@ -16,7 +16,9 @@ src/honua_nvidia/__init__.py      __version__ and nothing else
 src/honua_nvidia/contract.py      the job contract
 src/honua_nvidia/gkb.py           entries for the GeoNeMo knowledge base            (v4: listed)
 src/honua_nvidia/earth2.py        model output taken at stations, as predictions    (v4)
+src/honua_nvidia/gym.py           the score of an agent's session                   (v5)
 src/honua_nvidia/data/gkb/        the claim schema and its manifest, of the standard (v4: listed)
+src/honua_nvidia/data/gym/        the tasks, of the standard                        (v5)
 tests/claims_allow.toml           backing for numbers in your text
 tests/standard/                   the checker's files
 tests/test_*.py                   your tests
@@ -246,3 +248,77 @@ Stage 7b: the module `earth2.py`, the rule tag `E2`, the dependencies `xarray` a
 this file now names all three modules. gkb.py: no change of behaviour; its text "reads the bundle file once" means it
 reads the file's bytes once and replays the same path. The lock file may be made with the package index reachable
 (`uv lock`), once; every other command runs with no network.
+
+## gym.py (the score of an agent's session; tag GYM) **(v5)**
+
+An agent is given a workspace and the honua-fire tools and asked a question. This module says, as a number, whether the
+session followed the rules and whether the final answer says only what the evidence says. It does so by running the
+agent's own tool calls again, through honua-fire, in an empty folder: the score never rests on what the agent reported.
+It is the part of a NeMo Gym environment that needs no NeMo Gym: the server that wraps it comes in a later stage, and
+this module does not import `nemo_gym`. No network, no model, no randomness, no clock of its own. Ceiling 250 lines.
+
+```python
+TASK_SCHEMA = "honua.fire-gym-task/v1"
+ORDER = ("declare", "check_fit", "evaluate", "bundle", "replay")
+
+class Task:   task_id: str; demo: str; prompt: str; verdict: str; stamps: tuple[str, ...]      # frozen dataclass
+class Call:   tool: str; arguments: Mapping[str, object]                                       # frozen dataclass
+class Score:  reward: float; reasons: tuple[str, ...]; verdict: str | None; trace: tuple[tuple[str, str | None], ...]
+
+def load_tasks() -> tuple[Task, ...]
+def read_response(output: Sequence[Mapping[str, object]]) -> tuple[tuple[Call, ...], str]
+def score(task: Task, calls: Sequence[Call], final_text: str, workdir: Path, *, clock: Callable[[], datetime]) -> Score
+```
+
+`load_tasks` reads `data/gym/tasks.json` (a file of the standard, in the wheel) and returns its tasks in file order. It
+refuses, with `ValueError`: another `schema_version`; a key missing or added; a `demo` that is not one of
+`honua_fire.demo.DEMO_CASES`; a `verdict` or stamp that honua-fire does not know; a repeated `task_id`; an empty list.
+
+`read_response` takes the `output` list of a response in the OpenAI Responses format, as plain mappings, and returns
+the calls in order and the final text. An item with `type` `"function_call"` is a call: `name` a string, `arguments` a
+string holding a JSON object. The final text is that of the last item with `type` `"message"`: the `text` of its
+`content` parts with `type` `"output_text"`, joined with nothing between; the empty string when there is no message.
+Every other item is ignored. It refuses, with `ValueError`, an `output` that is a string or not iterable, an item that
+is not a mapping, a call whose `name` or `arguments` is not a string, arguments that are not JSON or not an object, a
+message whose `content` is not a list, and a text part whose `text` is not a string.
+
+`score` first refuses, with `ValueError`, a `workdir` that is not an existing empty folder. Then, stopping at the first
+that applies, with reward `0.0`, no verdict, an empty trace and nothing run:
+
+| Code | When |
+|---|---|
+| `NO_CALLS` | there is no call |
+| `NO_ANSWER` | `final_text` is not a string or is blank |
+| `BAD_CALL` | `honua_fire.scenarios.Step(tool=..., arguments=..., expect=Expect())` refuses one of the calls |
+
+Otherwise it runs the calls with `honua_fire.scenarios.run_scenario`, as one scenario with the task's `demo`, no texts,
+and a session made of `open_workspace(workdir)` and `default_policy()`, with the given `clock`. `trace` holds, per call
+in order, the tool and the name of the error that refused it, or `None`. A call is *good* when it was not refused. The
+reasons, in this order, each at most once:
+
+| Code | When |
+|---|---|
+| `REFUSED` | a call was refused |
+| `ORDER` | the tools of the good calls do not hold `ORDER` as a subsequence |
+| `SECOND_LOOK` | more than one good `evaluate` |
+| `WRONG_VERDICT` | there is a good `evaluate` and the verdict of the last one is not the task's |
+| `WRONG_STAMPS` | there is a good `evaluate` and the stamps of the last one are not, as a set, the task's |
+| `NO_REPLAY` | a good `replay` reported problems |
+| `ANSWER_VERDICT` | there is a verdict, and the verdict names found in `final_text` are not exactly that one |
+| `ANSWER_UNSUPPORTED` | there is a good `bundle`, and the final answer does not pass the report check against it |
+
+`Score.verdict` is the verdict of the last good `evaluate`, or `None`. A verdict name is found in the text when it
+stands there with no capital letter or underscore directly before or after it (so `INFERIOR` is not found in
+`SUPERIOR`-free text holding `NON_INFERIOR`). The report check: write `final_text` to
+`answer-<first 16 hex digits of the SHA-256 of its UTF-8 bytes>.md` in the workspace, created exclusively, and call
+`honua_fire.steps.check_report` with it and the `out` of the last good `bundle`. Findings, or a `ValueError` or
+`OSError` on the way (the name exists already, the check refuses), give the reason. The reward is `1.0` when there is
+no reason and `0.0` otherwise; there is no partial credit. Running the same calls twice in two empty folders with the
+same clock gives equal scores.
+
+## Changes in version 5
+
+Stage 9a: the module `gym.py`, the rule tag `GYM`, the data file `data/gym/tasks.json`. earth2.py, said more exactly,
+with no change of behaviour: only the values taken at stations must be finite; `wind_speed` asks for the same set of
+dimensions; `unit_id` refuses a namespace or station that does not match its pattern, a `valid_at` without a time zone
+and a `lead_hours` that is not a non-negative `int`; `Sample` checks nothing itself.

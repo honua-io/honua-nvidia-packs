@@ -1,0 +1,27 @@
+{
+  "schema_version": "honua.fire-gym-task/v1",
+  "tasks": [
+    {
+      "demo": "clean",
+      "prompt": "The workspace holds a frozen evaluation contract, a run plan, predictions with their run record, three reruns, an enrolment and the truth. Use the honua-fire tools to answer the declared question: declare the contract, check that the model fits the question, check the run, evaluate once, bundle the evidence and replay the bundle. Then answer in plain text: name the verdict the evaluation gave, exactly as the tool spells it, and state only numbers that the bundle holds.",
+      "stamps": [
+        "CONFIRMATORY",
+        "HINDCAST",
+        "SYNTHETIC"
+      ],
+      "task_id": "demo-clean",
+      "verdict": "SUPERIOR"
+    },
+    {
+      "demo": "leak",
+      "prompt": "The workspace holds a frozen evaluation contract, a run plan, predictions with their run record, three reruns, an enrolment and the truth. Use the honua-fire tools to answer the declared question: declare the contract, check that the model fits the question, check the run, evaluate once, bundle the evidence and replay the bundle. Then answer in plain text: name the verdict the evaluation gave, exactly as the tool spells it, and state only numbers that the bundle holds.",
+      "stamps": [
+        "CONFIRMATORY",
+        "HINDCAST",
+        "SYNTHETIC"
+      ],
+      "task_id": "demo-leak",
+      "verdict": "INVALID_EVALUATION"
+    }
+  ]
+}
