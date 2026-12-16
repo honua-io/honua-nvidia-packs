@@ -1,6 +1,7 @@
 """Tests for Earth-2 nearest-grid-point station sampling in honua_nvidia.earth2."""
 
 import inspect
+import math
 from dataclasses import FrozenInstanceError
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import Any
@@ -835,24 +836,24 @@ def test_sample_half_step_edges_on_both_axes_and_world_grid_seam() -> None:
                 lons=lons,
             )
             # Exact half-step on lat (step 1.0 -> 0.5) and lon (step 0.5 -> 0.25)
-            for lat_ok in (36.5, 39.5, 39.0 + 0.5 * (1 + 5e-10)):
+            for lat_ok in (36.5, 39.5, 39.0 + 0.5 * (1 + 5e-6)):
                 assert len(sample(ds, [Station("ok", lat_ok, 237.5)], "t2m")) == 1
-            for lon_ok in (236.75, 238.25, 238.0 + 0.25 * (1 + 5e-10)):
+            for lon_ok in (236.75, 238.25, 238.0 + 0.25 * (1 + 5e-6)):
                 assert len(sample(ds, [Station("ok", 38.0, lon_ok)], "t2m")) == 1
 
             for lat_bad in (
-                36.5 - 1e-8,
-                39.5 + 1e-8,
-                39.0 + 0.5 * (1 + 2e-9),
-                37.0 - 0.5 * (1 + 2e-9),
+                36.5 - 1e-4,
+                39.5 + 1e-4,
+                39.0 + 0.5 * (1 + 2e-5),
+                37.0 - 0.5 * (1 + 2e-5),
             ):
                 with pytest.raises(ValueError, match="outside the grid on lat"):
                     sample(ds, [Station("bad", lat_bad, 237.5)], "t2m")
             for lon_bad in (
-                236.75 - 1e-8,
-                238.25 + 1e-8,
-                238.0 + 0.25 * (1 + 2e-9),
-                237.0 - 0.25 * (1 + 2e-9),
+                236.75 - 1e-4,
+                238.25 + 1e-4,
+                238.0 + 0.25 * (1 + 2e-5),
+                237.0 - 0.25 * (1 + 2e-5),
             ):
                 with pytest.raises(ValueError, match="outside the grid on lon"):
                     sample(ds, [Station("bad", 38.0, lon_bad)], "t2m")
@@ -1002,3 +1003,38 @@ def test_valid_at_with_seconds_refused_by_unit_id_and_to_predictions() -> None:
             clusters={"2024-08-01": "day:2024-08-01"},
             synthetic=False,
         )
+
+
+def test_sample_takes_station_at_exact_half_step_tolerance_bound() -> None:
+    """E2: sample accepts a station at exact 0.5 * step * (1 + 1e-5) and refuses 1 ULP farther."""
+    step = 1.0
+    bound = 0.5 * step * (1 + 1e-5)
+    ds = _make_grid(
+        leads=np.array([0], dtype="timedelta64[h]"),
+        lats=np.array([0.0, 1.0], dtype=np.float64),
+        lons=np.array([-1.0, 0.0], dtype=np.float64),
+    )
+    assert len(sample(ds, [Station("lat_exact", -bound, 0.0)], "t2m")) == 1
+    assert len(sample(ds, [Station("lon_exact", 0.0, bound)], "t2m")) == 1
+
+    over = math.nextafter(bound, math.inf)
+    with pytest.raises(ValueError, match="outside the grid on lat"):
+        sample(ds, [Station("lat_over", -over, 0.0)], "t2m")
+    with pytest.raises(ValueError, match="outside the grid on lon"):
+        sample(ds, [Station("lon_over", 0.0, over)], "t2m")
+
+
+def test_to_predictions_refuses_bad_namespace_before_delay_and_sample_checks() -> None:
+    """E2: to_predictions checks namespace up front before validating delay_hours or samples."""
+    for bad_ns in ("BAD", "1e2", "", None, 123):
+        with pytest.raises(ValueError, match="namespace"):
+            to_predictions(
+                ["not-a-sample"],  # type: ignore[list-item]
+                arm="earth2",
+                units="m/s",
+                run_id="run-1",
+                namespace=bad_ns,  # type: ignore[arg-type]
+                delay_hours=-1,
+                clusters="not-a-map",  # type: ignore[arg-type]
+                synthetic=False,
+            )

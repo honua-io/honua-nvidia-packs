@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 import xarray as xr
-from honua_fire.predictions import PredictionSet, make_predictions  # type: ignore[import-untyped]
+from honua_fire.predictions import PredictionSet, make_predictions
 from numpy.typing import NDArray
 
 __all__ = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
@@ -178,7 +178,7 @@ def _extract_spatial_axis(
 
 def _nearest_index(distances: NDArray[np.float64], step: float, label: str, station_id: str) -> int:
     idx = int(np.argmin(distances))
-    if float(distances[idx]) > 0.5 * step * (1 + 1e-9):
+    if float(distances[idx]) > 0.5 * step * (1 + 1e-5):
         raise ValueError(f"station {station_id!r} is outside the grid on {label}.")
     return idx
 

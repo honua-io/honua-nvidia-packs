@@ -8,7 +8,7 @@ version = "0.3.0"
 description = "Compute adapters that run NVIDIA models and hand output files to honua-fire."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.14,<3.15"
 authors = [
     { name = "Mike McDougall", email = "mike@honua.io" },
 ]
@@ -23,6 +23,9 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.6",
     "mypy>=1.11",
+]
+gym = [
+    "nemo-gym>=0.7,<0.8",
 ]
 
 [tool.uv]
@@ -39,10 +42,11 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+ignore = ["UP037"]
 
 [tool.ruff.lint.mccabe]
 max-complexity = 12
@@ -59,4 +63,8 @@ files = ["src/honua_nvidia"]
 
 [[tool.mypy.overrides]]
 module = ["honua_sdk", "honua_sdk.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["nemo_gym", "nemo_gym.*"]
 ignore_missing_imports = true

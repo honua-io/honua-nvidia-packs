@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-import honua_fire  # type: ignore[import-untyped]
+import honua_fire
 from honua_fire import bundle as _bundle
 from honua_fire import claims, report
 

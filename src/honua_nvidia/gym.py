@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from importlib import resources
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, Literal, NoReturn, cast
 
-from honua_fire import (  # type: ignore[import-untyped]
+from honua_fire import (
     claims,
     demo,
     policy,
@@ -155,7 +155,7 @@ def _build_steps(calls: Sequence[Call]) -> tuple[scenarios.Step, ...] | None:
         if not isinstance(call, Call):
             return None
         raw = call.arguments
-        args: object = dict(raw) if isinstance(raw, Mapping) else raw
+        args: Any = dict(raw) if isinstance(raw, Mapping) else raw
         try:
             built.append(scenarios.Step(tool=call.tool, arguments=args, expect=scenarios.Expect()))
         except ValueError:
@@ -172,7 +172,7 @@ def _check_answer_report(session: steps.Session, final_text: str, bundle_out: ob
         with answer_path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(final_text)
         outcome = steps.check_report(session, answer_name, [bundle_out])
-    except (ValueError, OSError):
+    except ValueError, OSError:
         return False
     return not bool(outcome.findings)
 
@@ -236,7 +236,7 @@ def score(
         return Score(0.0, ("BAD_CALL",), None, ())
 
     scenario = scenarios.Scenario(
-        schema_version=scenarios.SCENARIO_SCHEMA,
+        schema_version=cast(Literal["honua.fire.scenario.v1"], scenarios.SCENARIO_SCHEMA),
         scenario_id="gym-session",
         title="gym session",
         rule="R12",

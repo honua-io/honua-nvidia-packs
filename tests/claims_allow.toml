@@ -17,5 +17,5 @@ why = "Step refusal returns the BAD_CALL reason code with zero reward per docs/A
 
 [[fallback]]
 file = "src/honua_nvidia/gym.py"
-line_contains = "except (ValueError, OSError):"
+line_contains = "except ValueError, OSError:"
 why = "Answer file or check_report refusal records the ANSWER_UNSUPPORTED reason code per docs/API.md"
