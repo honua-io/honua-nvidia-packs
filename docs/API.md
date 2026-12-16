@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 8 (stages 7a, 7c, 7b, 9a, 7d and 9b). Text marked **(v8)** is new or changed since version 7; **(v7)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 9 (stages 7a, 7c, 7b, 9a, 7d, 9b and 7e). Text marked **(v9)** is new or changed since version 8; **(v8)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
@@ -27,7 +27,7 @@ tests/test_*.py                   your tests
 
 Nothing else is tracked. Everything that was in the repository before is kept at the tag `archive-2026-12-14-czu`.
 
-`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python `>=3.14,<3.15` **(v7: NeMo Gym needs 3.13.14 or later, earth2studio less than 3.15)**, licence Apache-2.0,
+`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python `>=3.11,<3.15` **(v9: back to the range of version 4. Version 7 had raised the floor to 3.14 for NeMo Gym; that was the standard's fault, because the GPU worker image that runs these packs is built on a PyTorch image with an older Python. The extra `gym` is now `nemo-gym>=0.7,<0.8; python_version >= '3.14'`: on an older Python it installs nothing, and `gym_server.py` is then not importable, which is as intended)**, licence Apache-2.0,
 build backend hatchling, the wheel holds the package `honua_nvidia`. The runtime dependencies are `honua-fire`, `xarray` and `numpy` **(v4: the last two, approved by the owner)**;
 `honua-fire` is taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
 `pytest`, `ruff` and `mypy`. There is no script entry. The ruff and mypy settings are those of `honua-fire`
@@ -354,7 +354,7 @@ finished session. This module is that server for `gym.py`: it adds no judgement 
 only module that imports `nemo_gym`.
 
 `pyproject.toml`: the extra `gym` holds `nemo-gym>=0.7,<0.8`. Every check of this repository now runs in one environment,
-`uv sync --extra dev --extra gym`, on Python 3.14. The ruff target is `py314`. mypy gets one override more, for
+`uv sync --extra dev --extra gym`, on Python 3.14. **(v9)** The ruff target is `py311`, so no syntax newer than Python 3.11 is used (`except (ValueError, OSError):` keeps its brackets). A second check runs on the oldest Python: `uv sync --extra dev --frozen --python 3.11`, then `uv run --python 3.11 pytest -q --ignore=tests/test_gym_server.py` passes with nothing skipped, and there `import honua_nvidia.earth2, honua_nvidia.gkb, honua_nvidia.gym, honua_nvidia.contract` works while `nemo_gym` is absent. mypy gets one override more, for
 `nemo_gym` and `nemo_gym.*` with `ignore_missing_imports` (the package ships no type marker); the three classes below
 subclass its untyped classes and carry the three allowed `# type: ignore[misc]`. honua-fire now ships its type marker:
 the earlier `# type: ignore[import-untyped]` lines go.
@@ -399,3 +399,7 @@ gym_server.py: the failure kind is `honua_fire:bad_response`. As built in stage 
 switched off for the project (the quoted annotations of contract.py are the server's own); `cases_path` is built from
 the module's own file. One warning of a package NeMo Gym brings with it may be silenced in
 `[tool.pytest.ini_options] filterwarnings`, by its exact message and category.
+
+## Changes in version 9
+
+Stage 7e. Python `>=3.11,<3.15` again; the extra `gym` only on Python 3.14 or later; ruff target `py311`; a second check on Python 3.11. No module changes but one line of gym.py, back to its bracketed form.
