@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 6 (stages 7a, 7c, 7b, 9a and 7d). Text marked **(v6)** is new or changed since version 5; **(v5)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 7 (stages 7a, 7c, 7b, 9a, 7d and 9b). Text marked **(v7)** is new or changed since version 6; **(v6)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds four modules **(v5)**: the job contract (stage 7a), entries for the
@@ -17,6 +17,7 @@ src/honua_nvidia/contract.py      the job contract
 src/honua_nvidia/gkb.py           entries for the GeoNeMo knowledge base            (v4: listed)
 src/honua_nvidia/earth2.py        model output taken at stations, as predictions    (v4)
 src/honua_nvidia/gym.py           the score of an agent's session                   (v5)
+src/honua_nvidia/gym_server.py    the NeMo Gym resources server around it           (v7)
 src/honua_nvidia/data/gkb/        the claim schema and its manifest, of the standard (v4: listed)
 src/honua_nvidia/data/gym/        the tasks, of the standard                        (v5)
 tests/claims_allow.toml           backing for numbers in your text
@@ -26,7 +27,7 @@ tests/test_*.py                   your tests
 
 Nothing else is tracked. Everything that was in the repository before is kept at the tag `archive-2026-12-14-czu`.
 
-`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python `>=3.11,<3.15`, the range of earth2studio **(v4)**, licence Apache-2.0,
+`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python `>=3.14,<3.15` **(v7: NeMo Gym needs 3.13.14 or later, earth2studio less than 3.15)**, licence Apache-2.0,
 build backend hatchling, the wheel holds the package `honua_nvidia`. The runtime dependencies are `honua-fire`, `xarray` and `numpy` **(v4: the last two, approved by the owner)**;
 `honua-fire` is taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
 `pytest`, `ruff` and `mypy`. There is no script entry. The ruff and mypy settings are those of `honua-fire`
@@ -231,7 +232,7 @@ valid time is a different unit at each lead time.
   smallest difference on the circle (a station at -122.38 and a grid value of 237.5 are 0.12 apart). Of two equally near
   values the one with the lower index is taken.
 - **(v6)** A station is outside the grid, and refused, when its nearest latitude or longitude is farther away than
-  `0.5 * step * (1 + 1e-9)`: half a cell beyond the outermost points and no more. Version 5 allowed a whole largest step,
+  `0.5 * step * (1 + 1e-5)` **(v7: was `1e-9`, which did not fit the `1e-6` allowed between steps)**: half a cell beyond the outermost points and no more. Version 5 allowed a whole largest step,
   which on an uneven axis could be the far side of the planet.
 - A value that is not finite is refused. So are an empty list of stations, two stations with one `id`, a `data` that is
   not a `Dataset`, and a variable it does not hold. Every refusal is a `ValueError` and nothing is returned.
@@ -345,3 +346,48 @@ gkb.py: `claim_extension` takes only a recomputed receipt of the claim it is giv
 
 gym.py, said more exactly, with no change of behaviour: `Score` is frozen; `read_response` refuses bytes and a mapping
 as `output` and checks every message; `NO_REPLAY` applies when any good `replay` reported problems.
+
+## gym_server.py (the NeMo Gym resources server; tag GYM) **(v7)**
+
+NeMo Gym (the package `nemo-gym`, Apache-2.0) runs an agent on tasks and asks a resources server for the reward of each
+finished session. This module is that server for `gym.py`: it adds no judgement of its own. Ceiling 120 lines. It is the
+only module that imports `nemo_gym`.
+
+`pyproject.toml`: the extra `gym` holds `nemo-gym>=0.7,<0.8`. Every check of this repository now runs in one environment,
+`uv sync --extra dev --extra gym`, on Python 3.14. The ruff target is `py314`. mypy gets one override more, for
+`nemo_gym` and `nemo_gym.*` with `ignore_missing_imports` (the package ships no type marker); the three classes below
+subclass its untyped classes and carry the three allowed `# type: ignore[misc]`. honua-fire now ships its type marker:
+the earlier `# type: ignore[import-untyped]` lines go.
+
+```python
+SCORED_AT = datetime(2026, 1, 1, tzinfo=UTC)          # the fixed time every session is scored at
+
+class FireVerifyRequest(BaseVerifyRequest):           # model_config = ConfigDict(extra="allow"); task_id: str
+class FireVerifier:                                   # async def verify(self, body: FireVerifyRequest) -> BaseVerifyResponse
+class FireResourcesServerConfig(BaseResourcesServerConfig):   # REVERIFY_MODE: ClassVar[ReverifyMode] = ReverifyMode.STATELESS
+class FireResourcesServer(FireVerifier, SimpleResourcesServer):   # ray_enabled = False; config: FireResourcesServerConfig
+VERIFIER_FIXTURE = VerifierFixture(server_factory=FireVerifier, request_model=FireVerifyRequest, cases_path=<data/gym/verifier_cases.jsonl in the package>)
+```
+
+`verify`:
+
+1. The task is the one of `load_tasks()` with the request's `task_id`. An unknown id raises `ValueError`: the request is
+   wrong, not the agent.
+2. `output` is every item of `body.response.output` as `item.model_dump(mode="json")`. `read_response(output)` gives the
+   calls and the final text. If it raises `ValueError`, the result is reward `0.0` with
+   `failure_kind="honua_fire:BAD_RESPONSE"` and `failure_reason` the text of the error.
+3. Otherwise `score(task, calls, text, <a new temporary folder, removed afterwards>, clock=<always SCORED_AT>)`. The
+   result is `BaseVerifyResponse(**body.model_dump(), reward=score.reward, failure_reason=<the reason codes joined with
+   ", ", or None when there is none>)`. `mask_sample` is never set: every reward here is a valid measurement.
+
+Run as a script (`python -m honua_nvidia.gym_server`) it calls `FireResourcesServer.run_webserver()`; nothing runs on import.
+
+`data/gym/verifier_cases.jsonl` is a file of the standard, in NeMo Gym's own fixture format: honua-fire's stored
+session that follows the rules, on both tasks, with full reward; the same session with a wrong answer, and every stored
+session that breaks a rule, with none; one malformed request. NeMo Gym's `exercise_verifier_fixture` must pass on it.
+
+## Changes in version 7
+
+Stage 9b: the module `gym_server.py`, the extra `gym`, the data file `data/gym/verifier_cases.jsonl`, Python 3.14, one
+environment for every check. earth2.py: the half-step bound. gym.py: only what the type check needs now that honua-fire
+is typed; no change of behaviour.
