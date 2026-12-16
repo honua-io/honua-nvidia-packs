@@ -1,0 +1,75 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+stage = 7
+package_root = "src/honua_nvidia"
+total_ceiling = 2500
+
+[ceilings]
+"__init__.py" = 40
+"contract.py" = 260
+
+[active]
+modules = ["__init__.py", "contract.py"]
+
+[api]
+"__init__.py" = ["__version__"]
+"contract.py" = [
+  "GpStatus", "GpResult", "Artifact", "OutputSink", "OutputSizeExceeded", "ProgressReporter", "Logger",
+  "CancellationToken", "JobCancelled", "GpContext", "local_context",
+]
+
+[constants]
+
+[data]
+[data.files]
+
+[tooling]
+line_length = 100
+ruff_select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+ruff_never_ignored = ["E501", "E702", "BLE001", "C901", "PLR0915", "F401", "F841"]
+max_complexity = 12
+max_statements = 60
+max_inline_suppressions = 3
+mypy_override_keys = ["module", "ignore_missing_imports"]
+
+[dependencies]
+allowed = ["honua-fire", "pytest", "ruff", "mypy"]
+
+[imports]
+forbidden = [
+  "pickle", "cPickle", "dill", "joblib", "cloudpickle", "marshal", "shelve",
+  "subprocess", "pty", "multiprocessing", "ctypes",
+  "importlib.util", "importlib.machinery", "runpy", "imp",
+  "packs", "pyretechnics", "pandas", "sklearn",
+]
+network = [
+  "socket", "ssl", "http", "urllib.request", "urllib3", "requests", "httpx", "aiohttp",
+  "ftplib", "smtplib", "websockets", "boto3", "botocore", "fsspec", "s3fs", "gcsfs",
+]
+network_allowed_in = []
+forbidden_calls = [
+  "eval", "exec", "compile", "__import__", "os.system", "os.popen", "importlib.import_module",
+]
+
+[wording]
+words = [
+  "verified", "validated", "audited", "certified", "production-ready", "bit-for-bit",
+  "quantitatively",
+]
+scope = ["README.md", "AGENTS.md", "pyproject.toml", "docs/**/*.md", "src/**/*", "skills/**/*"]
+exclude = []
+
+[numbers]
+scope = ["README.md", "docs/**/*.md", "src/**/*.py", "skills/**/*"]
+exclude = ["docs/API.md"]
+ignore_after = ["python", "section", "sections", "version", "stage"]
+value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
+
+[rule_tags]
+rules = 13
+other = ["SEAM", "TOOL", "JOB"]
+
+[no_fallback]
+calls = [
+  "nan_to_num", "fillna", "ffill", "bfill", "interpolate", "nanmean", "nansum", "nanmedian",
+  "nanstd", "nanvar", "nanmin", "nanmax", "nanquantile", "nanpercentile", "dropna",
+]

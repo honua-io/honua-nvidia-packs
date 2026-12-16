@@ -1,0 +1,83 @@
+# honua-nvidia-packs: what to build
+
+Version 1 (stage 7a). This file belongs to the outside checker. Commit it unchanged.
+
+The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
+their output to `honua-fire` as plain files. Stage 7a builds the frame and one module, the job contract. The Earth-2
+adapter and the GeoNeMo files come in later stages and are not to be started.
+
+## Layout
+
+```
+AGENTS.md  LICENSE  README.md  pyproject.toml  uv.lock  .gitignore
+docs/API.md
+src/honua_nvidia/__init__.py      __version__ and nothing else
+src/honua_nvidia/contract.py      the job contract
+tests/standard/                   the checker's files
+tests/test_*.py                   your tests
+```
+
+Nothing else is tracked. Everything that was in the repository before is kept at the tag `archive-2026-12-14-czu`.
+
+`pyproject.toml`: project name `honua-nvidia-packs`, version `0.3.0`, Python 3.12 or later, licence Apache-2.0,
+build backend hatchling, the wheel holds the package `honua_nvidia`. The only runtime dependency is `honua-fire`,
+taken from the local folder `../honua-fire` through `[tool.uv.sources]` (not editable). The extra `dev` holds
+`pytest`, `ruff` and `mypy`. There is no script entry. The ruff and mypy settings are those of `honua-fire`
+(`mypy` strict on `src/honua_nvidia`).
+
+## contract.py (the job contract; tag JOB)
+
+A GPU job on Honua Server calls a tool as `execute(context) -> GpResult`. The server's harness owns that contract.
+This module repeats its tool-author surface, so that a tool written and tested here runs unchanged on the server.
+`tests/standard/server_contract_snapshot.json` records the server's surface, and `tests/standard/test_server_contract.py`
+compares this module with it.
+
+```python
+class GpStatus:            SUCCEEDED = "succeeded"; FAILED = "failed"
+class GpResult:            status: str; message: str | None = None        # frozen dataclass
+    succeeded(message=None) -> GpResult      failed(message) -> GpResult      ok -> bool
+class Artifact:            name: str; path: Path; size_bytes: int          # frozen dataclass
+class OutputSizeExceeded(RuntimeError)
+class OutputSink:          __init__(*, max_total_bytes); add_artifact(name, path) -> Artifact
+                           artifacts -> tuple[Artifact, ...]; total_bytes -> int; max_total_bytes -> int
+class ProgressReporter(Protocol):   report(pct, phase)
+class Logger(Protocol):             info(message); warn(message)
+class JobCancelled(RuntimeError)
+class CancellationToken:   cancel(); is_cancelled -> bool; raise_if_cancelled()
+class GpContext:           params, inputs, client, output, progress, log, cancellation, workdir   # frozen dataclass
+
+def local_context(params: Mapping[str, Any], inputs: Mapping[str, Path], workdir: Path, *, max_total_bytes: int) -> GpContext
+```
+
+Behaviour of the ten classes is the server's, to the letter:
+
+- `GpResult.failed` refuses an empty message with `ValueError`. `ok` is true only for `succeeded`.
+- `OutputSink` refuses a `max_total_bytes` that is not positive (`ValueError`).
+- `add_artifact` refuses, with `ValueError`, a name that is empty, is `.` or `..`, or contains `/`, `\` or `:`; and a name
+  already registered, compared without regard to case. It refuses a path that is not a file with `FileNotFoundError`.
+  It refuses with `OutputSizeExceeded` when the file would take the total above the cap; the sink is then unchanged.
+  Otherwise it records the artifact with the file's size and returns it.
+- `CancellationToken.raise_if_cancelled` raises `JobCancelled` once `cancel` was called.
+- The field `client` of `GpContext` has the annotation of the server (`"HonuaClient | None"`, with the import under
+  `TYPE_CHECKING`). The package does not depend on `honua_sdk`; one mypy override for that module may be added.
+- The default of `GpContext.workdir` is the server's.
+
+`local_context` builds a context for a run outside the server: `client` is `None`, the logger writes lines to stderr
+in the server's form (`[tool] INFO  ...`, `[tool] WARN  ...`), the progress reporter logs through it with the
+percentage clamped to 0 to 100, and the cancellation token is fresh. It refuses, with `ValueError`: a `workdir` that
+is not an existing folder; an input whose path is not an existing file; `params` or `inputs` that is not a mapping;
+and a `max_total_bytes` that is not a positive `int` (a `bool` is refused). There is no default cap: the caller states
+it. The mappings are copied, so a later change of the caller's dictionaries does not reach the context.
+
+This module has no network code, reads no environment variable, stages no input and uploads nothing: on the server
+the harness does that, and outside it the caller hands over local files.
+
+## __init__.py
+
+`__version__ = "0.3.0"`, equal to the version in `pyproject.toml`, and `__all__ = ["__version__"]`.
+
+## README.md
+
+At most 25 lines: what the package is for (two sentences), that it depends on `honua-fire`, that stage 7a holds the
+job contract only, where the earlier content is kept (the tag), and the offline check command. No result number, no
+model-skill statement, and none of the words the wording lint lists.
