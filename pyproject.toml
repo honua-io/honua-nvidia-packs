@@ -8,12 +8,14 @@ version = "0.3.0"
 description = "Compute adapters that run NVIDIA models and hand output files to honua-fire."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 authors = [
     { name = "Mike McDougall", email = "mike@honua.io" },
 ]
 dependencies = [
     "honua-fire",
+    "xarray>=2024.1",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
