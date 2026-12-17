@@ -40,16 +40,23 @@ from honua_fire.run import load_run_plan, load_run_record
 from honua_fire.sources import load_source_cards
 
 import honua_nvidia
-from honua_nvidia.contract import GpStatus, JobCancelled, local_context
+from honua_nvidia.contract import (
+    CancellationToken,
+    GpContext,
+    GpStatus,
+    JobCancelled,
+    OutputSink,
+    local_context,
+)
 from honua_nvidia.fire_weather import (
     ARTIFACTS,
-    MODEL_CARD,
+    MODELS,
     REQUEST_SCHEMA,
-    SOURCE,
     STEP_HOURS,
     UNITS,
     WEIGHTS_INPUT,
     Forecast,
+    Model,
     execute,
     parse_request,
     run,
@@ -64,6 +71,7 @@ FIXED_NOW = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
 def _request_doc(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
         "schema": REQUEST_SCHEMA,
+        "model": "fourcastnet3",
         "run_id": "run-2026-07-01",
         "arm": "fcn3",
         "namespace": "wx",
@@ -94,6 +102,8 @@ def _grid_dataset(
     lead_hours: list[int],
     *,
     include_t2m: bool = True,
+    include_d2m: bool = True,
+    include_tp06: bool = True,
     include_wind: bool = True,
     nan_t2m: bool = False,
 ) -> xr.Dataset:
@@ -110,6 +120,12 @@ def _grid_dataset(
         if nan_t2m:
             arr[0, 0, 1, 1] = np.nan
         data_vars["t2m"] = (("time", "lead_time", "lat", "lon"), arr)
+    if include_d2m:
+        d2m = np.full(shape, 282.5, dtype=np.float64)
+        data_vars["d2m"] = (("time", "lead_time", "lat", "lon"), d2m)
+    if include_tp06:
+        tp06 = np.full(shape, 0.0025, dtype=np.float64)
+        data_vars["tp06"] = (("time", "lead_time", "lat", "lon"), tp06)
     if include_wind:
         u = np.full(shape, 3.0, dtype=np.float64)
         v = np.full(shape, 4.0, dtype=np.float64)
@@ -127,6 +143,8 @@ class _FakeEngine:
         *,
         leads: list[int] | None = None,
         include_t2m: bool = True,
+        include_d2m: bool = True,
+        include_tp06: bool = True,
         include_wind: bool = True,
         nan_t2m: bool = False,
         input_digest: str = VALID_INPUT_DIGEST,
@@ -138,6 +156,8 @@ class _FakeEngine:
         self.calls: list[tuple[datetime, int, int]] = []
         self._leads = leads
         self._include_t2m = include_t2m
+        self._include_d2m = include_d2m
+        self._include_tp06 = include_tp06
         self._include_wind = include_wind
         self._nan_t2m = nan_t2m
         self._input_digest = input_digest
@@ -157,6 +177,8 @@ class _FakeEngine:
             self._override_init or init_at,
             all_leads,
             include_t2m=self._include_t2m,
+            include_d2m=self._include_d2m,
+            include_tp06=self._include_tp06,
             include_wind=self._include_wind,
             nan_t2m=self._nan_t2m,
         )
@@ -186,6 +208,7 @@ def _sample_contract(cluster_ids: tuple[str, ...]) -> Contract:
 def test_parse_request_valid_and_sorts_leads() -> None:
     """PACK: parse_request accepts valid JSON, ignores extra params, and sorts lead_hours."""
     req = parse_request(_params(lead_hours=[24, 6, 12], init_at="2026-07-01T06:00:00+00:00"))
+    assert req.model == "fourcastnet3"
     assert req.run_id == "run-2026-07-01"
     assert req.arm == "fcn3"
     assert req.namespace == "wx"
@@ -217,7 +240,13 @@ def test_parse_request_refuses_malformed_input(bad_params: Any) -> None:
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"schema": "wrong.schema/v1"},
+        {"schema": "honua.nvidia.fire-weather-request/v1"},
+        {"schema": "wrong.schema/v2"},
+        {"model": "unknown_model"},
+        {"model": 123},
+        {"model": ["gfs"]},
+        {"model": "fourcastnet3", "variable": "d2m"},
+        {"model": "fourcastnet3", "variable": "tp06"},
         {"extra_key": 1},
         {"run_id": ""},
         {"run_id": "   "},
@@ -301,9 +330,9 @@ def test_run_t2m_writes_valid_honua_fire_artifacts_and_passes_fit(tmp_path: Path
     assert preds.run_id == "run-2026-07-01"
     assert preds.table.num_rows == 4
 
-    assert plan.model_card == MODEL_CARD
-    assert plan.model_inputs == (SOURCE,)
-    assert plan.input_sources == (SOURCE,)
+    assert plan.model_card == "fourcastnet3"
+    assert plan.model_inputs == ("era5",)
+    assert plan.input_sources == ("era5",)
     assert plan.variables == ("t2m",)
     assert plan.lead_hours == (12, 24)
     assert plan.area is not None
@@ -807,3 +836,321 @@ def test_verify_rerun_returns_run_failure_and_propagates_cancellation(tmp_path: 
             orig_dir, ctx_b, eng_b, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
         )
     assert eng_b.calls == []
+
+
+def test_models_registry_matches_standard() -> None:
+    """PACK: MODELS and UNITS define the three v12 models, licences, sources, and variables."""
+    assert set(MODELS) == {"fourcastnet3", "aifs_single_1_1", "gfs"}
+    assert MODELS["fourcastnet3"] == Model(
+        "fourcastnet3", "era5", "apache-2.0", {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
+    )
+    assert MODELS["aifs_single_1_1"] == Model(
+        "aifs_single_1_1",
+        "era5",
+        "cc-by-4.0",
+        {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")},
+    )
+    assert MODELS["gfs"] == Model(
+        None,
+        "gfs",
+        None,
+        {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")},
+    )
+    assert UNITS == {"t2m": "K", "d2m": "K", "tp06": "m", "ws10m": "m s-1"}
+
+
+def test_parse_request_refuses_missing_model() -> None:
+    """PACK: parse_request refuses a request omitting model because model has no default."""
+    doc = _request_doc()
+    del doc["model"]
+    with pytest.raises(ValueError):
+        parse_request({"request": json.dumps(doc)})
+
+
+@pytest.mark.parametrize(
+    ("model", "variable"),
+    [
+        ("fourcastnet3", "t2m"),
+        ("fourcastnet3", "ws10m"),
+        ("aifs_single_1_1", "t2m"),
+        ("aifs_single_1_1", "d2m"),
+        ("aifs_single_1_1", "tp06"),
+        ("aifs_single_1_1", "ws10m"),
+        ("gfs", "t2m"),
+        ("gfs", "d2m"),
+        ("gfs", "tp06"),
+        ("gfs", "ws10m"),
+    ],
+)
+def test_run_every_model_and_variable_loads_with_honua_fire(
+    tmp_path: Path, model: str, variable: str
+) -> None:
+    """PACK: run produces four honua-fire artifacts for every model and supported variable."""
+    spec = MODELS[model]
+    weights = None if spec.card is None else VALID_WEIGHTS_SHA
+    device = "cpu" if spec.card is None else "cuda"
+    ctx = local_context(
+        _params(model=model, variable=variable, arm=model),
+        {},
+        tmp_path,
+        max_total_bytes=10_000_000,
+    )
+    result = run(ctx, _FakeEngine(device=device), weights_sha256=weights, clock=lambda: FIXED_NOW)
+
+    assert result.ok
+    assert [a.name for a in ctx.output.artifacts] == list(ARTIFACTS)
+    preds = read_predictions(tmp_path / "predictions.parquet")
+    plan = load_run_plan(tmp_path / "plan.json")
+    record = load_run_record(tmp_path / "record.json")
+    req_raw = (tmp_path / "request.json").read_text(encoding="utf-8")
+
+    assert parse_request({"request": req_raw}).model == model
+    assert preds.units == UNITS[variable]
+    assert preds.table.num_rows == 4
+    assert plan.model_card == spec.card
+    assert plan.input_sources == (spec.source,)
+    assert record.weights_sha256 == weights
+    assert record.weights_licence == spec.licence
+    assert record.inputs[0].source == spec.source
+    assert record.device == device
+
+
+def test_aifs_plan_fit_passes_after_training_and_fails_inside_training(tmp_path: Path) -> None:
+    """PACK: honua_fire.fit passes AIFS plan after training years and fails inside them."""
+    after_dir, inside_dir = tmp_path / "after", tmp_path / "inside"
+    after_dir.mkdir()
+    inside_dir.mkdir()
+
+    ctx_after = local_context(
+        _params(model="aifs_single_1_1", arm="aifs", variable="tp06"),
+        {},
+        after_dir,
+        max_total_bytes=10_000_000,
+    )
+    res_after = run(
+        ctx_after, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert res_after.ok
+    plan_after = load_run_plan(after_dir / "plan.json")
+    rec_after = load_run_record(after_dir / "record.json")
+    c_after = _sample_contract(rec_after.folds[0].scored)
+    m_after, l_after = check_fit(
+        c_after,
+        plan_after,
+        load_model_cards(),
+        load_source_cards(),
+        default_policy().licences_allowed,
+    )
+    assert m_after.status == CheckStatus.PASS
+    assert l_after.status == CheckStatus.PASS
+
+    ctx_in = local_context(
+        _params(
+            model="aifs_single_1_1",
+            arm="aifs",
+            variable="d2m",
+            init_at="2022-07-01T00:00:00Z",
+            clusters={"2022-07-01": "day:2022-07-01", "2022-07-02": "day:2022-07-02"},
+        ),
+        {},
+        inside_dir,
+        max_total_bytes=10_000_000,
+    )
+    res_in = run(ctx_in, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+    assert res_in.ok
+    plan_in = load_run_plan(inside_dir / "plan.json")
+    rec_in = load_run_record(inside_dir / "record.json")
+    c_in = _sample_contract(rec_in.folds[0].scored)
+    m_in, l_in = check_fit(
+        c_in, plan_in, load_model_cards(), load_source_cards(), default_policy().licences_allowed
+    )
+    assert m_in.status == CheckStatus.FAIL
+    assert l_in.status == CheckStatus.PASS
+
+
+def test_gfs_plan_names_no_card_no_weights_and_source_gfs(tmp_path: Path) -> None:
+    """PACK: gfs run writes a card-free plan, None weights and licence, and gfs source."""
+    ctx = local_context(
+        _params(model="gfs", arm="gfs", variable="d2m"),
+        {},
+        tmp_path,
+        max_total_bytes=10_000_000,
+    )
+    result = run(ctx, _FakeEngine(device="cpu"), weights_sha256=None, clock=lambda: FIXED_NOW)
+
+    assert result.ok
+    plan = load_run_plan(tmp_path / "plan.json")
+    record = load_run_record(tmp_path / "record.json")
+    assert plan.model_card is None
+    assert plan.model_inputs == ()
+    assert plan.input_sources == ("gfs",)
+    assert plan.variables == ()
+    assert plan.lead_hours == ()
+    assert plan.area is not None
+    assert record.weights_sha256 is None
+    assert record.weights_licence is None
+    assert record.inputs[0].source == "gfs"
+    assert record.device == "cpu"
+
+    c = _sample_contract(record.folds[0].scored)
+    m_res, l_res = check_fit(
+        c, plan, load_model_cards(), load_source_cards(), default_policy().licences_allowed
+    )
+    assert m_res.status == CheckStatus.NOT_APPLICABLE
+    assert l_res.status == CheckStatus.PASS
+
+
+@pytest.mark.parametrize(
+    ("model", "weights"),
+    [
+        ("gfs", VALID_WEIGHTS_SHA),
+        ("fourcastnet3", None),
+        ("aifs_single_1_1", None),
+    ],
+)
+def test_run_refuses_weights_mismatch_before_calling_engine(
+    tmp_path: Path, model: str, weights: str | None
+) -> None:
+    """PACK: run refuses weights for gfs and None weights for card models before engine runs."""
+    ctx = local_context(_params(model=model), {}, tmp_path, max_total_bytes=10_000_000)
+    eng = _FakeEngine()
+
+    result = run(ctx, eng, weights_sha256=weights, clock=lambda: FIXED_NOW)
+
+    assert not result.ok
+    assert result.status == GpStatus.FAILED
+    assert eng.calls == []
+    assert list(tmp_path.iterdir()) == []
+    assert ctx.output.artifacts == ()
+
+
+@pytest.mark.parametrize(
+    ("variable", "engine_kwargs"),
+    [
+        ("d2m", {"include_d2m": False}),
+        ("tp06", {"include_tp06": False}),
+    ],
+)
+def test_run_refuses_missing_d2m_or_tp06_from_engine(
+    tmp_path: Path, variable: str, engine_kwargs: dict[str, Any]
+) -> None:
+    """PACK: run refuses an AIFS forecast missing requested d2m or tp06 variable."""
+    ctx = local_context(
+        _params(model="aifs_single_1_1", variable=variable),
+        {},
+        tmp_path,
+        max_total_bytes=10_000_000,
+    )
+    res = run(
+        ctx, _FakeEngine(**engine_kwargs), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res.ok
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_execute_refuses_bad_request_and_gfs_weights_without_heavy_imports(tmp_path: Path) -> None:
+    """PACK: execute fails cleanly on bad request or gfs with weights without heavy imports."""
+    work_a, work_b, work_c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    work_a.mkdir()
+    work_b.mkdir()
+    work_c.mkdir()
+
+    ctx_bad = local_context(
+        _params(schema="honua.nvidia.fire-weather-request/v1"),
+        {},
+        work_a,
+        max_total_bytes=10_000_000,
+    )
+    res_bad = execute(ctx_bad)
+    assert not res_bad.ok
+    assert res_bad.status == GpStatus.FAILED
+
+    weights = tmp_path / "dummy.tar"
+    weights.write_bytes(b"unused")
+    ctx_gfs = local_context(
+        _params(model="gfs"), {WEIGHTS_INPUT: weights}, work_b, max_total_bytes=10_000_000
+    )
+    res_gfs = execute(ctx_gfs)
+    assert not res_gfs.ok
+    assert res_gfs.message is not None and "no weights" in res_gfs.message
+
+    ctx_aifs = local_context(
+        _params(model="aifs_single_1_1"), {}, work_c, max_total_bytes=10_000_000
+    )
+    res_aifs = execute(ctx_aifs)
+    assert not res_aifs.ok
+    assert res_aifs.message is not None and WEIGHTS_INPUT in res_aifs.message
+
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+@pytest.mark.parametrize("model", ["fourcastnet3", "aifs_single_1_1"])
+def test_execute_refuses_weights_path_that_is_not_a_file(tmp_path: Path, model: str) -> None:
+    """PACK: execute returns GpResult.failed when model_weights is a directory or missing path."""
+    workdir = tmp_path / f"work_{model}"
+    workdir.mkdir()
+    not_a_file_dir = tmp_path / f"dir_{model}"
+    not_a_file_dir.mkdir()
+    missing_file = tmp_path / f"missing_{model}.tar"
+    base_ctx = local_context(_params(model=model), {}, workdir, max_total_bytes=10_000_000)
+
+    for bad_weights in (not_a_file_dir, missing_file, str(missing_file)):
+        bad_inputs: Any = {WEIGHTS_INPUT: bad_weights}
+        ctx = GpContext(
+            params=base_ctx.params,
+            inputs=bad_inputs,
+            client=None,
+            output=OutputSink(max_total_bytes=10_000_000),
+            progress=base_ctx.progress,
+            log=base_ctx.log,
+            cancellation=CancellationToken(),
+            workdir=workdir,
+        )
+        res = execute(ctx)
+        assert not res.ok
+        assert res.status == GpStatus.FAILED
+        assert res.message and WEIGHTS_INPUT in res.message
+        assert list(workdir.iterdir()) == []
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+def test_verify_rerun_gfs_none_weights_and_mismatch_refusals(tmp_path: Path) -> None:
+    """PACK: verify_rerun treats two None weights as equal and refuses None vs hash mismatches."""
+    gfs_orig, gfs_ok, gfs_bad = tmp_path / "gfs_orig", tmp_path / "gfs_ok", tmp_path / "gfs_bad"
+    gfs_orig.mkdir()
+    gfs_ok.mkdir()
+    gfs_bad.mkdir()
+    ctx_orig = local_context(
+        _params(model="gfs", arm="gfs", variable="tp06"), {}, gfs_orig, max_total_bytes=10_000_000
+    )
+    assert run(ctx_orig, _FakeEngine(device="cpu"), weights_sha256=None, clock=lambda: FIXED_NOW).ok
+
+    ctx_ok = local_context({}, {}, gfs_ok, max_total_bytes=10_000_000)
+    res_ok = verify_rerun(
+        gfs_orig, ctx_ok, _FakeEngine(device="cpu"), weights_sha256=None, clock=lambda: FIXED_NOW
+    )
+    assert res_ok.ok
+    assert res_ok.message is not None and "reproduced" in res_ok.message
+
+    eng_bad = _FakeEngine(device="cpu")
+    ctx_bad = local_context({}, {}, gfs_bad, max_total_bytes=10_000_000)
+    res_bad = verify_rerun(
+        gfs_orig, ctx_bad, eng_bad, weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_bad.ok
+    assert res_bad.message is not None and "weights differ" in res_bad.message
+    assert eng_bad.calls == []
+
+    card_orig, card_bad = tmp_path / "card_orig", tmp_path / "card_bad"
+    _seed_original_run(card_orig, model="aifs_single_1_1")
+    card_bad.mkdir()
+    eng_card = _FakeEngine()
+    ctx_card = local_context({}, {}, card_bad, max_total_bytes=10_000_000)
+    res_card = verify_rerun(
+        card_orig, ctx_card, eng_card, weights_sha256=None, clock=lambda: FIXED_NOW
+    )
+    assert not res_card.ok
+    assert res_card.message is not None and "weights differ" in res_card.message
+    assert eng_card.calls == []

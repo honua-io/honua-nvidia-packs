@@ -2,8 +2,10 @@
 
 import hashlib
 import io
+import json
 import sys
 import tarfile
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,7 +14,9 @@ import pytest
 import xarray as xr
 
 from honua_nvidia import engine
-from honua_nvidia.engine import Earth2Engine, archive_digest, load_engine
+from honua_nvidia.contract import local_context
+from honua_nvidia.engine import AifsEngine, Earth2Engine, GfsEngine, archive_digest, load_engine
+from honua_nvidia.fire_weather import REQUEST_SCHEMA, run
 
 
 def _make_tar(
@@ -42,6 +46,8 @@ def test_importing_engine_does_not_load_torch_or_earth2studio() -> None:
     assert "torch" not in sys.modules
     assert "earth2studio" not in sys.modules
     assert hasattr(engine, "Earth2Engine")
+    assert hasattr(engine, "AifsEngine")
+    assert hasattr(engine, "GfsEngine")
     assert hasattr(engine, "load_engine")
     assert hasattr(engine, "archive_digest")
 
@@ -129,23 +135,37 @@ def test_earth2_engine_refuses_cpu_or_blank_device() -> None:
     assert isinstance(eng, Earth2Engine)
 
 
-def test_load_engine_refuses_existing_model_folder(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["fourcastnet3", "aifs_single_1_1"])
+def test_load_engine_refuses_existing_model_folder(tmp_path: Path, model: str) -> None:
     """PACK: load_engine refuses when workdir/model already exists before unpacking."""
-    weights = tmp_path / "weights.tar"
+    weights = tmp_path / f"{model}.tar"
     _make_tar(weights, [("model.bin", b"ok", None, None)])
-    (tmp_path / "model").mkdir()
+    work_dir = tmp_path / f"work_{model}"
+    work_dir.mkdir()
+    (work_dir / "model").mkdir()
 
     with pytest.raises(FileExistsError):
-        load_engine(weights, tmp_path)
+        load_engine(model, weights, work_dir)
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+    work_sym = tmp_path / f"sym_{model}"
+    work_sym.mkdir()
+    (work_sym / "model").symlink_to(tmp_path / "nowhere")
+    with pytest.raises(FileExistsError):
+        load_engine(model, weights, work_sym)
 
 
-def test_load_engine_refuses_tar_path_traversal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["fourcastnet3", "aifs_single_1_1"])
+def test_load_engine_refuses_tar_path_traversal(tmp_path: Path, model: str) -> None:
     """PACK: load_engine refuses a tar archive with a member path escaping workdir/model."""
-    weights = tmp_path / "escape.tar"
+    weights = tmp_path / f"escape_{model}.tar"
     _make_tar(weights, [("../escape.txt", b"bad", None, None)])
+    workdir = tmp_path / f"work_{model}"
+    workdir.mkdir()
 
     with pytest.raises(tarfile.FilterError):
-        load_engine(weights, tmp_path)
+        load_engine(model, weights, workdir)
     assert not (tmp_path / "escape.txt").exists()
 
 
@@ -155,7 +175,7 @@ def test_load_engine_refuses_tar_symlink_outside_folder(tmp_path: Path) -> None:
     _make_tar(weights, [("evil_link", b"", tarfile.SYMTYPE, "/etc/passwd")])
 
     with pytest.raises(tarfile.FilterError):
-        load_engine(weights, tmp_path)
+        load_engine("fourcastnet3", weights, tmp_path)
 
 
 def test_archive_digest_matches_hand_derived_sha256sum_manifest(tmp_path: Path) -> None:
@@ -298,3 +318,273 @@ def test_archive_digest_refuses_empty_folder_only_and_non_tar(tmp_path: Path) ->
     not_a_path: Any = str(empty_tar)
     with pytest.raises(ValueError):
         archive_digest(not_a_path)
+
+
+def test_load_engine_docstring_warns_about_aifs_pickle_weights() -> None:
+    """PACK: load_engine docstring states that AIFS weights are a pickle from the publisher."""
+    doc = load_engine.__doc__ or ""
+    assert "pickle" in doc.lower()
+    assert "publisher" in doc.lower()
+
+
+def test_load_engine_refuses_unknown_model_and_weights_mismatches_before_imports(
+    tmp_path: Path,
+) -> None:
+    """PACK: load_engine refuses unknown model, gfs with weights, and card model without weights."""
+    tar_path = tmp_path / "weights.tar"
+    _make_tar(tar_path, [("a.bin", b"ok", None, None)])
+
+    with pytest.raises(ValueError):
+        load_engine("unknown_model", tar_path, tmp_path)
+    bad_model: Any = 123
+    with pytest.raises(ValueError):
+        load_engine(bad_model, tar_path, tmp_path)
+    with pytest.raises(ValueError):
+        load_engine("gfs", tar_path, tmp_path)
+    with pytest.raises(ValueError):
+        load_engine("fourcastnet3", None, tmp_path)
+    with pytest.raises(ValueError):
+        load_engine("aifs_single_1_1", None, tmp_path)
+
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+def test_load_engine_refuses_non_dir_workdir_and_non_file_weights(tmp_path: Path) -> None:
+    """PACK: load_engine refuses a non-folder workdir or non-file weights before heavy imports."""
+    tar_path = tmp_path / "weights.tar"
+    _make_tar(tar_path, [("a.bin", b"ok", None, None)])
+    regular_file = tmp_path / "not_a_dir.txt"
+    regular_file.write_text("hi", encoding="utf-8")
+    missing_dir = tmp_path / "missing_dir"
+    bad_dir_str: Any = str(tmp_path)
+
+    for model, w in (("fourcastnet3", tar_path), ("aifs_single_1_1", tar_path), ("gfs", None)):
+        for bad_workdir in (regular_file, missing_dir, bad_dir_str):
+            with pytest.raises(ValueError):
+                load_engine(model, w, bad_workdir)
+
+    weights_dir = tmp_path / "weights_dir"
+    weights_dir.mkdir()
+    missing_weights = tmp_path / "missing.tar"
+    bad_weights_str: Any = str(tar_path)
+    for model in ("fourcastnet3", "aifs_single_1_1"):
+        for bad_weights in (weights_dir, missing_weights, bad_weights_str):
+            with pytest.raises(ValueError):
+                load_engine(model, bad_weights, tmp_path)
+
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+def test_gfs_engine_returns_dataset_digest_and_integrates_with_run(tmp_path: Path) -> None:
+    """PACK: GfsEngine reads source DataArray, computes known digest, and runs through pack."""
+    out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+    lats = np.array([37.0, 37.25, 37.5], dtype=np.float64)
+    lons = np.array([237.5, 237.75, 238.0], dtype=np.float64)
+    recorded: list[tuple[Any, Any, Any]] = []
+    values = np.arange(1 * 2 * 5 * 3 * 3, dtype=np.float64).reshape(1, 2, 5, 3, 3)
+
+    def fake_source(time: Any, lead_time: Any, variable: Any) -> xr.DataArray:
+        recorded.append((time, lead_time, variable))
+        return xr.DataArray(
+            values,
+            dims=("time", "lead_time", "variable", "lat", "lon"),
+            coords={
+                "time": time,
+                "lead_time": lead_time.astype("timedelta64[ns]"),
+                "variable": variable,
+                "lat": lats,
+                "lon": lons,
+            },
+        )
+
+    eng = GfsEngine(fake_source)
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    fc = eng.forecast(init_at, 2, seed=99)
+
+    assert len(recorded) == 1
+    req_t, req_lt, req_vars = recorded[0]
+    assert req_t.dtype == np.dtype("datetime64[ns]")
+    assert req_lt.dtype == np.dtype("timedelta64[h]")
+    assert req_lt.tolist() == [timedelta(hours=6), timedelta(hours=12)]
+    assert list(req_vars) == out_vars
+    assert fc.device == "cpu"
+    assert fc.input_digest == hashlib.sha256(np.ascontiguousarray(values).tobytes()).hexdigest()
+    assert set(fc.data.data_vars) == set(out_vars)
+    assert set(fc.data.sizes) == {"time", "lead_time", "lat", "lon"}
+    np.testing.assert_array_equal(fc.data["tp06"].to_numpy(), values[:, :, 2, :, :])
+
+    req_doc = {
+        "schema": REQUEST_SCHEMA,
+        "model": "gfs",
+        "run_id": "gfs-e2e",
+        "arm": "gfs",
+        "namespace": "wx",
+        "variable": "tp06",
+        "init_at": "2026-07-01T00:00:00Z",
+        "lead_hours": [6, 12],
+        "stations": [{"id": "stn_a", "lat": 37.25, "lon": -122.25}],
+        "clusters": {"2026-07-01": "day:2026-07-01"},
+        "delay_hours": 6,
+        "seed": 0,
+    }
+    ctx = local_context({"request": json.dumps(req_doc)}, {}, tmp_path, max_total_bytes=10_000_000)
+    res = run(ctx, eng, weights_sha256=None, clock=lambda: datetime(2026, 7, 1, 12, 0, tzinfo=UTC))
+    assert res.ok
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+def test_gfs_engine_refusals_and_singleton_dim_normalization() -> None:
+    """PACK: GfsEngine drops singleton dims and refuses bad nsteps, bad source, or extra dims."""
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    eng_bad_ret = GfsEngine(lambda t, lt, v: "not-a-dataarray")
+    with pytest.raises(ValueError):
+        eng_bad_ret.forecast(init_at, 1, 0)
+    for bad_nsteps in (0, -2, True):
+        with pytest.raises(ValueError):
+            eng_bad_ret.forecast(init_at, bad_nsteps, 0)
+    plus_two = datetime(2026, 7, 1, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+    with pytest.raises(ValueError):
+        eng_bad_ret.forecast(plus_two, 1, 0)
+
+    def missing_var_source(t: Any, lt: Any, v: Any) -> xr.DataArray:
+        return xr.DataArray(
+            np.zeros((1, 1, 1, 2, 2)),
+            dims=("time", "lead_time", "variable", "lat", "lon"),
+            coords={"time": t, "lead_time": lt, "variable": ["t2m"], "lat": [0, 1], "lon": [0, 1]},
+        )
+
+    with pytest.raises(ValueError, match="missing variables"):
+        GfsEngine(missing_var_source).forecast(init_at, 1, 0)
+
+    def singleton_source(t: Any, lt: Any, v: Any) -> xr.DataArray:
+        return xr.DataArray(
+            np.ones((1, 1, 1, len(v), 2, 2)),
+            dims=("ensemble", "time", "lead_time", "variable", "lat", "lon"),
+            coords={
+                "ensemble": [0],
+                "time": t,
+                "lead_time": lt,
+                "variable": v,
+                "lat": [0.0, 1.0],
+                "lon": [0.0, 1.0],
+            },
+        )
+
+    fc = GfsEngine(singleton_source).forecast(init_at, 1, 0)
+    assert set(fc.data.sizes) == {"time", "lead_time", "lat", "lon"}
+
+
+def test_aifs_engine_construction_and_offline_refusals() -> None:
+    """PACK: AifsEngine validates device, static_digest, nsteps, and init_at without torch."""
+    good_hex = "a" * 64
+    with pytest.raises(ValueError):
+        AifsEngine(object(), object(), "cpu", good_hex)
+    with pytest.raises(ValueError):
+        AifsEngine(object(), object(), "   ", good_hex)
+    with pytest.raises(ValueError):
+        AifsEngine(object(), object(), "cuda", "not-hex")
+
+    eng = AifsEngine(object(), object(), "cuda", good_hex)
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    for bad_nsteps in (0, -1, True):
+        with pytest.raises(ValueError):
+            eng.forecast(init_at, bad_nsteps, 0)
+    plus_one = datetime(2026, 7, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+    with pytest.raises(ValueError):
+        eng.forecast(plus_one, 1, 0)
+    assert "torch" not in sys.modules
+    assert "earth2studio" not in sys.modules
+
+
+def test_aifs_static_digest_and_prefixed_source_digest() -> None:
+    """PACK: _aifs_static_digest and prefixed _DigestSource match hand-derived SHA-256."""
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray[Any, Any]) -> None:
+            self._arr = arr
+
+        def detach(self) -> "_FakeTensor":
+            return self
+
+        def cpu(self) -> "_FakeTensor":
+            return self
+
+        def numpy(self) -> np.ndarray[Any, Any]:
+            return self._arr
+
+    class _FakeSparse:
+        def __init__(self, arr: np.ndarray[Any, Any]) -> None:
+            self._t = _FakeTensor(arr)
+
+        def values(self) -> _FakeTensor:
+            return self._t
+
+    inv = np.array([1.0, 2.0], dtype=np.float32)
+    m_fwd = np.array([3.0, 4.0], dtype=np.float32)
+    m_inv = np.array([5.0, 6.0], dtype=np.float32)
+
+    class _FakeAifsModel:
+        invariants = _FakeTensor(inv)
+        interpolation_matrix = _FakeSparse(m_fwd)
+        inverse_interpolation_matrix = _FakeSparse(m_inv)
+
+    static_dig = engine._aifs_static_digest(_FakeAifsModel())
+    expected_static = hashlib.sha256(inv.tobytes() + m_fwd.tobytes() + m_inv.tobytes()).hexdigest()
+    assert static_dig == expected_static
+
+    src_arr = np.array([7.0, 8.0], dtype=np.float64)
+    wrapped = engine._DigestSource(lambda: src_arr, static_dig.encode("ascii"))
+    wrapped()
+    expected_input = hashlib.sha256(
+        static_dig.encode("ascii") + np.ascontiguousarray(src_arr).tobytes()
+    ).hexdigest()
+    assert wrapped.digest == expected_input
+
+
+def test_collect_aifs_dataset_reads_lead_time_and_refuses_bad_sequences() -> None:
+    """PACK: _collect_aifs_dataset reads lead_time, skips lead<=0 without tp06, and checks steps."""
+    out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+    t_arr = np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]")
+    lats, lons = np.array([37.0, 37.25]), np.array([237.5, 237.75])
+
+    def _step(lead_hours: list[int], vars_present: list[str], fill: float) -> xr.DataArray:
+        shape = (1, len(lead_hours), len(vars_present), 2, 2)
+        return xr.DataArray(
+            np.full(shape, fill, dtype=np.float64),
+            dims=("time", "lead_time", "variable", "lat", "lon"),
+            coords={
+                "time": t_arr,
+                "lead_time": np.array(lead_hours, dtype="timedelta64[h]"),
+                "variable": vars_present,
+                "lat": lats,
+                "lon": lons,
+            },
+        )
+
+    def _infinite_valid_iter() -> Any:
+        # Initial step has no tp06 (as in real AIFS) and must be skipped by reading lead_time.
+        yield _step([-6, 0], ["d2m", "t2m", "u10m", "v10m"], 0.0)
+        h = 6
+        while True:
+            yield _step([h - 6, h], out_vars, float(h))
+            h += 6
+
+    ds = engine._collect_aifs_dataset(_infinite_valid_iter(), 2, t_arr)
+    assert dict(ds.sizes) == {"time": 1, "lead_time": 2, "lat": 2, "lon": 2}
+    assert set(ds.data_vars) == set(out_vars)
+    assert ds["tp06"].values[0, 0, 0, 0] == 6.0
+    assert ds["tp06"].values[0, 1, 0, 0] == 12.0
+
+    bad_sequences = [
+        [_step([6], out_vars, 1.0), _step([18], out_vars, 2.0)],
+        [_step([12], out_vars, 2.0), _step([6], out_vars, 1.0)],
+        [_step([6], out_vars, 1.0), _step([6], out_vars, 1.0), _step([12], out_vars, 2.0)],
+        [_step([6], out_vars, 1.0)],
+        [_step([0], ["t2m"], 0.0)],
+    ]
+    for seq in bad_sequences:
+        with pytest.raises(ValueError):
+            engine._collect_aifs_dataset(iter(seq), 2, t_arr)
