@@ -4,6 +4,7 @@ import hashlib
 import re
 import tarfile
 from collections import OrderedDict
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,6 @@ import xarray as xr
 from honua_nvidia.fire_weather import MODELS, STEP_HOURS, Engine, Forecast
 
 __all__ = ["Earth2Engine", "AifsEngine", "GfsEngine", "load_engine", "archive_digest"]
-
 _REQUIRED_DIMS = frozenset({"time", "lead_time", "lat", "lon"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
@@ -24,9 +24,9 @@ def _output_vars(model: str) -> tuple[str, ...]:
 
 
 def _utc_naive(init_at: datetime, nsteps: int | None = None) -> datetime:
-    if nsteps is not None:
-        if isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps < 1:
-            raise ValueError("nsteps must be a positive int.")
+    bad_n = isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps < 1
+    if nsteps is not None and bad_n:
+        raise ValueError("nsteps must be a positive int.")
     bad_tz = isinstance(init_at, datetime) and init_at.tzinfo is not None
     if not isinstance(init_at, datetime) or (bad_tz and init_at.utcoffset() != timedelta(0)):
         raise ValueError("init_at must be a datetime with UTC offset zero.")
@@ -40,9 +40,18 @@ def _check_gpu_device(device: str) -> str:
 
 
 def _to_host_numpy(obj: Any) -> np.ndarray[Any, Any]:
-    raw = obj.data if hasattr(obj, "data") and not hasattr(obj, "detach") else obj
-    raw = raw.detach().cpu() if hasattr(raw, "detach") else raw
-    return np.asarray(raw.numpy() if hasattr(raw, "numpy") else raw)
+    raw = obj.data if isinstance(obj, xr.DataArray) else obj
+    if isinstance(raw, np.ndarray):
+        return raw
+    if hasattr(raw, "detach") and hasattr(raw, "cpu") and hasattr(raw, "numpy"):
+        out = raw.detach().cpu().numpy()
+    elif callable(getattr(raw, "get", None)) and not isinstance(raw, Mapping):
+        out = raw.get()
+    else:
+        raise TypeError(f"unsupported forecast array type: {type(raw).__name__}.")
+    if not isinstance(out, np.ndarray):
+        raise TypeError(f"host transfer returned {type(out).__name__}, expected numpy.ndarray.")
+    return out
 
 
 class _DigestSource:
@@ -88,8 +97,8 @@ def _collect_aifs_dataset(iterator: Any, nsteps: int, t_arr: np.ndarray[Any, Any
     leads: list[np.timedelta64] = []
     slices: list[xr.DataArray] = []
     for y in iterator:
-        raw = y.coords["lead_time"].values
-        if raw.size == 0 or np.isnat(lead := np.timedelta64(raw[-1])):
+        raw = y.coords["lead_time"].values if "lead_time" in y.coords else np.array([])
+        if raw.size == 0 or np.isnat(lead := np.timedelta64(np.atleast_1d(raw)[-1])):
             raise ValueError("AIFS iterator yielded an empty or missing lead_time.")
         if lead <= zero:
             continue
@@ -97,7 +106,7 @@ def _collect_aifs_dataset(iterator: Any, nsteps: int, t_arr: np.ndarray[Any, Any
             raise ValueError(f"AIFS iterator yielded unexpected lead_time {lead!r}.")
         sub = y.sel(variable=list(out_vars))
         coords = {d: np.asarray(sub.coords[d].values) for d in sub.dims if d in sub.coords}
-        da = xr.DataArray(_to_host_numpy(sub), dims=sub.dims, coords=coords)
+        da = xr.DataArray(_to_host_numpy(sub.data), dims=sub.dims, coords=coords)
         leads.append(lead)
         slices.append(da.isel(lead_time=-1, drop=True) if "lead_time" in da.dims else da)
         if lead == max_lead:
@@ -125,7 +134,6 @@ class Earth2Engine:
         self._model, self._source, self._device = model, source, _check_gpu_device(device)
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
-        """Run a deterministic FourCastNet 3 forecast on GPU."""
         from earth2studio.io import XarrayBackend
         from earth2studio.run import deterministic
 
@@ -145,13 +153,11 @@ class AifsEngine:
         self._model, self._source, self._static_digest = model, source, static_digest
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
-        """Run an AIFS Single forecast on GPU."""
         start = _utc_naive(init_at, nsteps)
         from earth2studio.data import fetch_data
         from earth2studio.run._fields import map_field
 
-        dev = _require_cuda().device(self._device)
-        model = self._model.to(dev)
+        model = self._model.to(dev := _require_cuda().device(self._device))
         ic, t_arr = model.input_coords(), np.array([start], dtype="datetime64[ns]")
         wrapped = _DigestSource(self._source, self._static_digest.encode("ascii"))
         v_arr, l_arr = ic.coords["variable"].values, ic.coords["lead_time"].values
@@ -165,11 +171,9 @@ class GfsEngine:
         self._source = source
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
-        """Read an archived GFS forecast from source."""
         start, out_vars = _utc_naive(init_at, nsteps), _output_vars("gfs")
-        times = np.array([start], dtype="datetime64[ns]")
         leads = np.array([s * STEP_HOURS for s in range(1, nsteps + 1)], dtype="timedelta64[h]")
-        da = self._source(times, leads, list(out_vars))
+        da = self._source(np.array([start], dtype="datetime64[ns]"), leads, list(out_vars))
         if not isinstance(da, xr.DataArray):
             raise ValueError("GFS source must return an xarray.DataArray.")
         digest = hashlib.sha256(np.ascontiguousarray(da.to_numpy()).tobytes()).hexdigest()
@@ -185,21 +189,19 @@ def _aifs_static_digest(model: Any) -> str:
 
 
 def load_engine(model: str, weights: Path | None, workdir: Path) -> Engine:
-    """Load the named engine into workdir; AIFS weights are a Python pickle that can run code,
-    so take them only from the publisher's repository."""
+    """AIFS weights are a Python pickle that can run code; take them only from the publisher."""
     if not isinstance(model, str) or model not in MODELS:
         raise ValueError(f"unknown model: {model!r}.")
-    if MODELS[model].card is None and weights is not None:
-        raise ValueError(f"model {model!r} takes no weights.")
-    if MODELS[model].card is not None and (not isinstance(weights, Path) or not weights.is_file()):
-        raise ValueError("weights must be a Path to an existing tar file.")
     if not isinstance(workdir, Path) or not workdir.is_dir():
         raise ValueError("workdir must be a Path to an existing directory.")
-    if model == "gfs":
+    if MODELS[model].card is None:
+        if weights is not None:
+            raise ValueError(f"model {model!r} takes no weights.")
         from earth2studio.data import GFS_FX
 
         return GfsEngine(GFS_FX(cache=False, verbose=False))
-    assert weights is not None
+    if not isinstance(weights, Path) or not weights.is_file():
+        raise ValueError("weights must be a Path to an existing tar file.")
     folder = workdir / "model"
     if folder.exists() or folder.is_symlink():
         raise FileExistsError(f"model folder already exists: {folder}")
@@ -242,7 +244,6 @@ def _add_member(archive: tarfile.TarFile, member: tarfile.TarInfo, out: dict[str
 
 
 def archive_digest(weights: Path) -> str:
-    """Compute a packing-independent SHA-256 digest over regular files in a tar archive."""
     if not isinstance(weights, Path) or not weights.is_file():
         raise ValueError("weights must be a Path to an existing tar file.")
     digests: dict[str, str] = {}

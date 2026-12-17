@@ -5,9 +5,10 @@ import io
 import json
 import sys
 import tarfile
+import types
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 import numpy as np
 import pytest
@@ -588,3 +589,363 @@ def test_collect_aifs_dataset_reads_lead_time_and_refuses_bad_sequences() -> Non
     for seq in bad_sequences:
         with pytest.raises(ValueError):
             engine._collect_aifs_dataset(iter(seq), 2, t_arr)
+
+
+class _FakeCuPyArray:
+    """Minimal CuPy-like duck array: refuses np.asarray with TypeError, transfers via .get()."""
+
+    def __init__(self, arr: np.ndarray[Any, Any], calls: list[int]) -> None:
+        self._arr = np.asarray(arr)
+        self._calls = calls
+        self.shape = self._arr.shape
+        self.ndim = self._arr.ndim
+        self.dtype = self._arr.dtype
+        self.size = self._arr.size
+        self.data = object()
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> NoReturn:
+        raise TypeError("Implicit conversion to a NumPy array is not allowed. Please use .get()")
+
+    def __array_function__(self, func: Any, types_: Any, args: Any, kwargs: Any) -> Any:
+        return NotImplemented
+
+    def __array_ufunc__(self, ufunc: Any, method: Any, *inputs: Any, **kwargs: Any) -> Any:
+        return NotImplemented
+
+    def __getitem__(self, key: Any) -> "_FakeCuPyArray":
+        return _FakeCuPyArray(self._arr[key], self._calls)
+
+    def get(self) -> np.ndarray[Any, Any]:
+        self._calls.append(1)
+        return self._arr.copy()
+
+
+class _StrictTorchTensor:
+    """Minimal torch-like tensor requiring .detach().cpu().numpy() in order."""
+
+    def __init__(
+        self, arr: np.ndarray[Any, Any], *, detached: bool = False, on_cpu: bool = False
+    ) -> None:
+        self._arr = np.asarray(arr)
+        self._detached = detached
+        self._on_cpu = on_cpu
+        self.shape = self._arr.shape
+        self.ndim = self._arr.ndim
+        self.dtype = self._arr.dtype
+        self.data = object()
+
+    def __array__(self, dtype: Any = None, copy: Any = None) -> NoReturn:
+        raise TypeError("cannot convert CUDA tensor to numpy without detach().cpu().numpy()")
+
+    def __array_namespace__(self, api_version: Any = None) -> Any:
+        return np
+
+    def detach(self) -> "_StrictTorchTensor":
+        return _StrictTorchTensor(self._arr, detached=True, on_cpu=self._on_cpu)
+
+    def cpu(self) -> "_StrictTorchTensor":
+        if not self._detached:
+            raise RuntimeError("must detach before cpu")
+        return _StrictTorchTensor(self._arr, detached=True, on_cpu=True)
+
+    def numpy(self) -> np.ndarray[Any, Any]:
+        if not (self._detached and self._on_cpu):
+            raise RuntimeError("must detach and move to cpu before numpy")
+        return self._arr.copy()
+
+
+def test_collect_aifs_dataset_transfers_cupy_like_arrays_via_get() -> None:
+    """PACK: _collect_aifs_dataset transfers CuPy-like arrays via .get() across the whole loop."""
+    all_vars = ["z500", "d2m", "t2m", "tp06", "u10m", "v10m"]
+    out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+    t_arr = np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]")
+    lats, lons = np.array([37.0, 37.25]), np.array([237.5, 237.75])
+    get_calls: list[int] = []
+
+    sample_cupy = _FakeCuPyArray(np.ones((2, 2), dtype=np.float64), [])
+    with pytest.raises(TypeError):
+        np.asarray(sample_cupy)
+
+    def _cupy_step(lead_hours: list[int], vars_present: list[str], offset: float) -> xr.DataArray:
+        raw = np.arange(1 * len(lead_hours) * len(vars_present) * 2 * 2, dtype=np.float64).reshape(
+            1, len(lead_hours), len(vars_present), 2, 2
+        )
+        raw = raw + offset
+        return xr.DataArray(
+            _FakeCuPyArray(raw, get_calls),
+            dims=("time", "lead_time", "variable", "lat", "lon"),
+            coords={
+                "time": t_arr,
+                "lead_time": np.array(lead_hours, dtype="timedelta64[h]"),
+                "variable": vars_present,
+                "lat": lats,
+                "lon": lons,
+            },
+        )
+
+    yielded: list[int] = []
+
+    def _iterator() -> Any:
+        yielded.append(0)
+        yield _cupy_step([-6, 0], ["z500", "d2m", "t2m", "u10m", "v10m"], 0.0)
+        yielded.append(6)
+        yield _cupy_step([0, 6], all_vars, 100.0)
+        yielded.append(12)
+        yield _cupy_step([6, 12], all_vars, 200.0)
+        yielded.append(18)
+        yield _cupy_step([12, 18], all_vars, 300.0)
+
+    ds = engine._collect_aifs_dataset(_iterator(), 2, t_arr)
+    assert yielded == [0, 6, 12]
+    assert len(get_calls) == 2
+    assert dict(ds.sizes) == {"time": 1, "lead_time": 2, "lat": 2, "lon": 2}
+    assert set(ds.data_vars) == set(out_vars)
+    assert isinstance(ds["t2m"].data, np.ndarray)
+    expected_6 = np.arange(2 * 6 * 4, dtype=np.float64).reshape(1, 2, 6, 2, 2)[0, -1] + 100.0
+    expected_12 = np.arange(2 * 6 * 4, dtype=np.float64).reshape(1, 2, 6, 2, 2)[0, -1] + 200.0
+    for idx, name in enumerate(out_vars, start=1):
+        np.testing.assert_array_equal(ds[name].values[0, 0], expected_6[idx])
+        np.testing.assert_array_equal(ds[name].values[0, 1], expected_12[idx])
+    assert "cupy" not in sys.modules
+
+
+def test_to_host_numpy_handles_numpy_torch_cupy_and_refuses_other_types() -> None:
+    """PACK: _to_host_numpy takes numpy as-is, torch via detach().cpu().numpy(), CuPy via .get()."""
+    arr = np.array([[1.25, 2.5], [3.75, 5.0]], dtype=np.float32)
+    assert engine._to_host_numpy(arr) is arr
+    da_np = xr.DataArray(arr, dims=("lat", "lon"))
+    np.testing.assert_array_equal(engine._to_host_numpy(da_np), arr)
+
+    torch_like = _StrictTorchTensor(arr)
+    np.testing.assert_array_equal(engine._to_host_numpy(torch_like), arr)
+    da_torch = xr.DataArray(torch_like, dims=("lat", "lon"))
+    np.testing.assert_array_equal(engine._to_host_numpy(da_torch), arr)
+
+    cupy_calls: list[int] = []
+    cupy_like = _FakeCuPyArray(arr, cupy_calls)
+    np.testing.assert_array_equal(engine._to_host_numpy(cupy_like), arr)
+    da_cupy = xr.DataArray(_FakeCuPyArray(arr, cupy_calls), dims=("lat", "lon"))
+    np.testing.assert_array_equal(engine._to_host_numpy(da_cupy), arr)
+    assert len(cupy_calls) == 2
+
+    class _BadGet:
+        def get(self) -> list[float]:
+            return [1.0, 2.0]
+
+    class _BadTorch:
+        def detach(self) -> "_BadTorch":
+            return self
+
+        def cpu(self) -> "_BadTorch":
+            return self
+
+        def numpy(self) -> list[float]:
+            return [1.0]
+
+    class _OnlyDetach:
+        def detach(self) -> object:
+            return object()
+
+    for bad in (
+        [1.0, 2.0],
+        (1.0,),
+        42,
+        "text",
+        {"a": 1.0},
+        object(),
+        _BadGet(),
+        _BadTorch(),
+        _OnlyDetach(),
+    ):
+        with pytest.raises(TypeError):
+            engine._to_host_numpy(bad)
+
+
+def test_dataarray_to_dataset_and_gfs_refuse_non_dataarray_or_missing_variable_dim() -> None:
+    """PACK: _dataarray_to_dataset and GfsEngine refuse non-DataArray or missing variable dim."""
+    with pytest.raises(ValueError):
+        engine._dataarray_to_dataset("not-a-dataarray", ("t2m",))
+    with pytest.raises(ValueError):
+        engine._dataarray_to_dataset(xr.Dataset({"t2m": (("x",), [1.0])}), ("t2m",))
+
+    no_var_da = xr.DataArray(
+        np.zeros((1, 1, 2, 2), dtype=np.float64),
+        dims=("time", "lead_time", "lat", "lon"),
+        coords={
+            "time": np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]"),
+            "lead_time": np.array([6], dtype="timedelta64[h]"),
+            "lat": [0.0, 1.0],
+            "lon": [0.0, 1.0],
+            "variable": ("time", ["t2m"]),
+        },
+    )
+    with pytest.raises(ValueError, match="'variable' dim"):
+        engine._dataarray_to_dataset(no_var_da, ("t2m",))
+    with pytest.raises(ValueError, match="'variable' dim"):
+        GfsEngine(lambda t, lt, v: no_var_da).forecast(datetime(2026, 7, 1, 0, 0, tzinfo=UTC), 1, 0)
+    with pytest.raises(ValueError):
+        engine._normalize_dataset("not-a-dataset")
+
+
+def test_collect_aifs_dataset_refuses_empty_nat_or_missing_lead_time() -> None:
+    """PACK: _collect_aifs_dataset refuses empty, NaT, or missing lead_time coordinates."""
+    out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+    t_arr = np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]")
+    lats, lons = np.array([37.0, 37.25]), np.array([237.5, 237.75])
+
+    empty_lt = xr.DataArray(
+        np.zeros((1, 0, len(out_vars), 2, 2), dtype=np.float64),
+        dims=("time", "lead_time", "variable", "lat", "lon"),
+        coords={
+            "time": t_arr,
+            "lead_time": np.array([], dtype="timedelta64[h]"),
+            "variable": out_vars,
+            "lat": lats,
+            "lon": lons,
+        },
+    )
+    nat_lt = xr.DataArray(
+        np.zeros((1, 1, len(out_vars), 2, 2), dtype=np.float64),
+        dims=("time", "lead_time", "variable", "lat", "lon"),
+        coords={
+            "time": t_arr,
+            "lead_time": np.array([np.timedelta64("NaT", "h")]),
+            "variable": out_vars,
+            "lat": lats,
+            "lon": lons,
+        },
+    )
+    missing_lt = xr.DataArray(
+        np.zeros((1, len(out_vars), 2, 2), dtype=np.float64),
+        dims=("time", "variable", "lat", "lon"),
+        coords={"time": t_arr, "variable": out_vars, "lat": lats, "lon": lons},
+    )
+
+    for bad_item in (empty_lt, nat_lt, missing_lt):
+        with pytest.raises(ValueError, match="empty or missing lead_time"):
+            engine._collect_aifs_dataset(iter([bad_item]), 1, t_arr)
+
+
+def _install_stub_earth2_modules(
+    monkeypatch: pytest.MonkeyPatch, cuda_available: list[bool]
+) -> dict[str, Any]:
+    recorded: dict[str, Any] = {"fcn3": [], "aifs": [], "arco": [], "gfs": [], "cuda": 0}
+    inv = np.array([1.0, 2.0], dtype=np.float32)
+    m_fwd = np.array([3.0, 4.0], dtype=np.float32)
+    m_inv = np.array([5.0, 6.0], dtype=np.float32)
+
+    class _Sparse:
+        def __init__(self, arr: np.ndarray[Any, Any]) -> None:
+            self._t = _StrictTorchTensor(arr)
+
+        def values(self) -> _StrictTorchTensor:
+            return self._t
+
+    fcn3_sentinel = object()
+
+    class _AifsSentinel:
+        invariants = _StrictTorchTensor(inv)
+        interpolation_matrix = _Sparse(m_fwd)
+        inverse_interpolation_matrix = _Sparse(m_inv)
+
+    aifs_sentinel = _AifsSentinel()
+
+    class _Package:
+        def __init__(self, root: str) -> None:
+            self.root = root
+
+    class _FCN3:
+        @staticmethod
+        def load_model(pkg: _Package) -> object:
+            recorded["fcn3"].append(pkg.root)
+            return fcn3_sentinel
+
+    class _AIFS:
+        @staticmethod
+        def load_model(pkg: _Package) -> _AifsSentinel:
+            recorded["aifs"].append(pkg.root)
+            return aifs_sentinel
+
+    def _arco(*args: Any, **kwargs: Any) -> tuple[str, Any, Any]:
+        recorded["arco"].append((args, kwargs))
+        return ("arco", args, kwargs)
+
+    def _gfs_fx(*args: Any, **kwargs: Any) -> tuple[str, Any, Any]:
+        recorded["gfs"].append((args, kwargs))
+        return ("gfs_fx", args, kwargs)
+
+    def _is_available() -> bool:
+        recorded["cuda"] += 1
+        return cuda_available[0]
+
+    def _stub_mod(name: str, **attrs: Any) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        return mod
+
+    cuda_mod = _stub_mod("torch.cuda", is_available=_is_available)
+    modules = {
+        "torch": _stub_mod("torch", cuda=cuda_mod),
+        "torch.cuda": cuda_mod,
+        "earth2studio": _stub_mod("earth2studio"),
+        "earth2studio.data": _stub_mod("earth2studio.data", ARCO=_arco, GFS_FX=_gfs_fx),
+        "earth2studio.models": _stub_mod("earth2studio.models"),
+        "earth2studio.models.auto": _stub_mod("earth2studio.models.auto", Package=_Package),
+        "earth2studio.models.px": _stub_mod("earth2studio.models.px", FCN3=_FCN3, AIFS=_AIFS),
+    }
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    recorded["fcn3_model"] = fcn3_sentinel
+    recorded["aifs_model"] = aifs_sentinel
+    recorded["expected_static"] = hashlib.sha256(
+        inv.tobytes() + m_fwd.tobytes() + m_inv.tobytes()
+    ).hexdigest()
+    return recorded
+
+
+def test_load_engine_selects_model_class_with_stub_modules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: load_engine loads FCN3, AIFS, or GFS_FX per model using stubbed sys.modules."""
+    cuda_available = [True]
+    rec = _install_stub_earth2_modules(monkeypatch, cuda_available)
+    weights = tmp_path / "weights.tar"
+    _make_tar(weights, [("ckpt.bin", b"model-bytes", None, None)])
+
+    work_fcn = tmp_path / "fcn"
+    work_fcn.mkdir()
+    fcn_eng = load_engine("fourcastnet3", weights, work_fcn)
+    assert isinstance(fcn_eng, Earth2Engine)
+    assert rec["fcn3"] == [str(work_fcn / "model")]
+    assert rec["aifs"] == []
+    assert rec["gfs"] == []
+    assert (work_fcn / "model" / "ckpt.bin").read_bytes() == b"model-bytes"
+    assert fcn_eng._model is rec["fcn3_model"]
+    assert fcn_eng._device == "cuda"
+
+    work_aifs = tmp_path / "aifs"
+    work_aifs.mkdir()
+    aifs_eng = load_engine("aifs_single_1_1", weights, work_aifs)
+    assert isinstance(aifs_eng, AifsEngine)
+    assert rec["aifs"] == [str(work_aifs / "model")]
+    assert len(rec["fcn3"]) == 1
+    assert rec["arco"][-1] == ((), {"verbose": False})
+    assert aifs_eng._model is rec["aifs_model"]
+    assert aifs_eng._device == "cuda"
+    assert aifs_eng._static_digest == rec["expected_static"]
+
+    cuda_available[0] = False
+    cuda_before = rec["cuda"]
+    work_gfs = tmp_path / "gfs"
+    work_gfs.mkdir()
+    gfs_eng = load_engine("gfs", None, work_gfs)
+    assert isinstance(gfs_eng, GfsEngine)
+    assert rec["gfs"] == [((), {"cache": False, "verbose": False})]
+    assert rec["cuda"] == cuda_before
+
+    for gpu_model in ("fourcastnet3", "aifs_single_1_1"):
+        work_nocuda = tmp_path / f"nocuda_{gpu_model}"
+        work_nocuda.mkdir()
+        with pytest.raises(RuntimeError, match="CUDA"):
+            load_engine(gpu_model, weights, work_nocuda)
