@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 12 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v12)** is new or changed since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 13 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v13)** is new since version 12, **(v12)** since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
@@ -642,7 +642,9 @@ for y in model.create_iterator(x):
 
 `wrapped` is the source wrapped as for FourCastNet 3. Each item whose lead is above zero and at most
 `nsteps * STEP_HOURS` hours is kept: `y.sel(variable=<the output variables>)`, its data brought to the host as a
-numpy array. The loop ends at the item whose lead is `nsteps * STEP_HOURS` hours. The leads kept must be exactly
+numpy array. **(v13)** On a GPU earth2studio 1.0.0 gives the data of `y` as a CuPy array, not as a torch tensor: a CuPy
+array refuses `numpy.asarray` with a `TypeError` and is brought to the host by its method `.get()`. A numpy array is
+taken as it is, a torch tensor by `.detach().cpu().numpy()`, and any other type is a `TypeError`. `cupy` is not imported. The loop ends at the item whose lead is `nsteps * STEP_HOURS` hours. The leads kept must be exactly
 6, 12, ... up to that, in that order; anything else is a `ValueError`. The result is one `xr.Dataset` with the
 dimensions `time` (the one start), `lead_time` (`timedelta64`), `lat`, `lon` and one data variable per output
 variable, normalised as for FourCastNet 3. The `input_digest` is the SHA-256 of `static_digest` as ASCII text
@@ -664,7 +666,10 @@ contract after its training years and fails it for one inside them; the `gfs` pl
 source `gfs`; each refusal above, `run` given weights for `gfs` and none for a card model among them; `GfsEngine` with
 a made-up source (a small `xr.DataArray`) returns the dataset and the digest of known bytes; `load_engine` refuses an
 unknown model, `gfs` with weights and a card model without, each before any heavy import. The tests of version 11 stay,
-with the request key added. `AifsEngine.forecast` cannot run offline; it is run on the GPU by the outside checker.
+with the request key added. **(v13)** The step that brings data to the host is tested with a made-up array that has
+`.get()` and whose `__array__` raises `TypeError`, as CuPy's does, through the whole loop over a made-up iterator. Which
+model class `load_engine` loads for each model is tested with made-up `torch` and `earth2studio` modules put in
+`sys.modules` for that test only. `AifsEngine.forecast` cannot run offline; it is run on the GPU by the outside checker.
 
 ## Changes in version 11
 
@@ -680,3 +685,7 @@ Stage 8b: the modules `fire_weather.py` and `engine.py`, the tag PACK. The packa
 
 Stage 8d: the request names its model; `MODELS` replaces three constants; `AifsEngine` and `GfsEngine`; `load_engine`
 takes the model first; `d2m` and `tp06`. Stale text of version 11 corrected: one ceiling line and "the three files".
+
+## Changes in version 13
+
+Stage 8d, fix 1: the array type AIFS returns on a GPU, and two offline tests that stand in for the GPU.
