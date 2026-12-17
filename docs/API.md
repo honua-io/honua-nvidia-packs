@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 11 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b and 8c). Text marked **(v11)** is new or changed since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 12 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v12)** is new or changed since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
@@ -414,24 +414,38 @@ image. It runs no check and judges nothing: that is honua-fire's part. It import
 this package and the standard library; never `torch` or `earth2studio` (engine.py does). Ceiling 330 lines **(v11: was 260)**.
 
 ```python
-REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v1"
-MODEL_CARD = "fourcastnet3"; SOURCE = "era5"; STEP_HOURS = 6; WEIGHTS_INPUT = "model_weights"
-MODEL_VARIABLES = {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}      # what is asked of the model for each scored variable
-UNITS = {"t2m": "K", "ws10m": "m s-1"}
-ARTIFACTS = ("predictions.parquet", "plan.json", "record.json", "request.json")      # (v11) the request
+REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v2"      # (v12) was v1
+STEP_HOURS = 6; WEIGHTS_INPUT = "model_weights"
+UNITS = {"t2m": "K", "d2m": "K", "tp06": "m", "ws10m": "m s-1"}      # (v12) d2m and tp06
+ARTIFACTS = ("predictions.parquet", "plan.json", "record.json", "request.json")
+
+class Model:        # (v12) frozen dataclass
+    card: str | None; source: str; licence: str | None; variables: Mapping[str, tuple[str, ...]]
+MODELS = {          # (v12) replaces MODEL_CARD, SOURCE and MODEL_VARIABLES
+    "fourcastnet3":    Model("fourcastnet3", "era5", "apache-2.0", {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}),
+    "aifs_single_1_1": Model("aifs_single_1_1", "era5", "cc-by-4.0",
+                             {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")}),
+    "gfs":             Model(None, "gfs", None,
+                             {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")}),
+}
 
 class Request:      # frozen dataclass
     run_id: str; arm: str; namespace: str; variable: str; init_at: datetime; lead_hours: tuple[int, ...]
     stations: tuple[Station, ...]; clusters: dict[str, str]; delay_hours: int; seed: int
+    model: str      # (v12)
 class Forecast:     data: xr.Dataset; input_digest: str; device: str          # frozen dataclass
 class Engine(Protocol):
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast: ...
 
 def parse_request(params: Mapping[str, object]) -> Request
-def run(context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]) -> GpResult
+def run(context: GpContext, engine: Engine, *, weights_sha256: str | None, clock: Callable[[], datetime]) -> GpResult      # (v12) None
 def execute(context: GpContext) -> GpResult
-def verify_rerun(original: Path, context: GpContext, engine: Engine, *, weights_sha256: str, clock: Callable[[], datetime]) -> GpResult      # (v11)
+def verify_rerun(original: Path, context: GpContext, engine: Engine, *, weights_sha256: str | None, clock: Callable[[], datetime]) -> GpResult
 ```
+
+**(v12)** The text below still describes the pack as version 11 left it, for one model. Where it names `MODEL_CARD`,
+`SOURCE`, `MODEL_VARIABLES` or "the three files", read the section "What version 12 changes" further down, which
+overrides it.
 
 `parse_request` reads `params["request"]`, a JSON text (the server hands parameters over as strings). The document has
 exactly the keys `schema` (equal to `REQUEST_SCHEMA`), `run_id`, `arm`, `namespace`, `variable`, `init_at`,
@@ -489,7 +503,7 @@ the same three files byte for byte under a fixed clock; a cancelled token raises
 The only module that imports `torch` and `earth2studio`, and only inside its functions, so that importing it needs
 neither. Ceiling 130 lines **(v11: was 100)**. The package does not declare them: the worker image installs `earth2studio[fcn3]` 1.0.x and a `torch` build
 for its GPU, pinned there. mypy gets one override for `earth2studio`, `earth2studio.*`, `torch` with
-`ignore_missing_imports`. Ceiling 100 lines. It cannot run in the offline checks; it is run on the GPU in stage 8.
+`ignore_missing_imports`. It cannot run in the offline checks; it is run on the GPU in stage 8.
 
 ```python
 class Earth2Engine:     # implements fire_weather.Engine
@@ -550,6 +564,108 @@ same, and changes when one byte of one file changes; each refusal; `run` writes 
 request; `verify_rerun` reproduces a run of the made-up engine, reports a changed prediction with its size, and
 refuses other weights and other code without calling the engine.
 
+### What version 12 changes in the two modules **(v12)**
+
+The first study needs humidity and rain at 2 metres from two forecasts: ECMWF's AIFS Single 1.1, run here, and the
+archived GFS forecast, read here. Both go through the same pack and leave the same four files, so that honua-fire
+treats them alike. Ceilings: `fire_weather.py` 380 lines, `engine.py` 260 (every earlier figure is void).
+
+**The request** has one more key, `model`, a key of `MODELS`; a request of schema v1 is refused. `variable` must be a
+key of `MODELS[model].variables` (FourCastNet 3 asked for `d2m` is a `ValueError`). `tp06` at a lead is the rain of
+the six hours that end at that lead, in metres of water.
+
+**`run`** takes the model from the request.
+
+- `weights_sha256` must be `None` exactly when the model has no card, and 64 lower-case hex characters otherwise;
+  else `ValueError`, before the engine is called.
+- Step 2: the data must hold every variable of `MODELS[model].variables[variable]`.
+- The plan of a model with a card is as before, with that card, `model_inputs=(source,)`, `input_sources=(source,)`
+  and `variables=MODELS[model].variables[variable]`. The plan of a model without a card (`gfs`: nothing is run, an
+  archived forecast is read) is `RunPlan(model_card=None, model_inputs=(), input_sources=(source,), variables=(),
+  area=<the same area>, lead_hours=(), valid_from=..., valid_to=...)`.
+- The record takes `weights_sha256` as given and `weights_licence=MODELS[model].licence` (both `None` for `gfs`), and
+  `InputUse(source=<the model's source>, ...)` as before.
+
+**`execute`** parses the request first (a bad one is `GpResult.failed`). For a model with a card the weights input is
+required and its `archive_digest` taken, as before. For a model without one a weights input that is given is
+`GpResult.failed` (the message says the model takes no weights) and the digest is `None`. Then
+`engine.load_engine(request.model, <weights or None>, context.workdir)`.
+
+**`verify_rerun`** is unchanged. Two `None` weights are equal. For AIFS the publisher states that GPUs do not
+reproduce a forecast exactly, and a check on 2026-12-16 found two runs apart by hundredths of a kelvin: the message
+then says `predictions differ` with the largest difference, which is the honest answer; nothing is rounded away.
+
+**engine.py** now holds three engines. The output variables of each are every variable that any entry of its
+model's `variables` names, sorted.
+
+```python
+class Earth2Engine: ...     # FourCastNet 3, unchanged
+class AifsEngine:           # (v12)
+    def __init__(self, model: Any, source: Any, device: str, static_digest: str) -> None
+    def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast
+class GfsEngine:            # (v12)
+    def __init__(self, source: Any) -> None
+    def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast
+def load_engine(model: str, weights: Path | None, workdir: Path) -> Engine      # (v12) the model comes first
+def archive_digest(weights: Path) -> str
+```
+
+`load_engine` refuses, with `ValueError` and before it imports `torch` or `earth2studio`: a `model` that is not a key
+of `MODELS`; weights that are `None` for a model with a card; weights that are given for `gfs`. Then:
+
+- `"fourcastnet3"`: as version 10 built it.
+- `"aifs_single_1_1"`: the tar holds the files of `hf://ecmwf/aifs-single-1.1` (the checkpoint
+  `aifs-single-mse-1.1.ckpt` among them), unpacked as for FourCastNet 3. Then
+  `earth2studio.models.px.AIFS.load_model(Package(str(folder)))`, the source `earth2studio.data.ARCO(verbose=False)`,
+  the device `"cuda"` (no GPU: `RuntimeError`). Loading also fetches two things that are not in the archive:
+  interpolation matrices from ECMWF's earthkit repository and four fields that do not change in time from ECMWF's
+  data store. So that a record still names them, `static_digest` is the SHA-256 of the bytes of, in this order,
+  `model.invariants`, `model.interpolation_matrix.values()` and `model.inverse_interpolation_matrix.values()`, each as
+  `numpy.ascontiguousarray(t.detach().cpu().numpy()).tobytes()`.
+- `"gfs"`: `GfsEngine(earth2studio.data.GFS_FX(cache=False, verbose=False))`. No GPU is needed and none is asked for.
+
+`AifsEngine.forecast`. The library's `run.deterministic` cannot be used: it writes the starting state, which has no
+rain, and fails when rain is asked for. The loop, found to work on 2026-12-16 with earth2studio 1.0.0:
+
+```python
+from earth2studio.data import fetch_data
+from earth2studio.run._fields import map_field
+model = self._model.to(torch.device(self._device)); ic = model.input_coords()
+x = fetch_data(source=wrapped, time=np.array([start], dtype="datetime64[ns]"),
+               variable=ic.coords["variable"].values, lead_time=ic.coords["lead_time"].values,
+               device=torch.device(self._device))
+x = map_field(x, ic)
+for y in model.create_iterator(x):
+    lead = y.coords["lead_time"].values[-1]       # read it; never count steps
+    ...
+```
+
+`wrapped` is the source wrapped as for FourCastNet 3. Each item whose lead is above zero and at most
+`nsteps * STEP_HOURS` hours is kept: `y.sel(variable=<the output variables>)`, its data brought to the host as a
+numpy array. The loop ends at the item whose lead is `nsteps * STEP_HOURS` hours. The leads kept must be exactly
+6, 12, ... up to that, in that order; anything else is a `ValueError`. The result is one `xr.Dataset` with the
+dimensions `time` (the one start), `lead_time` (`timedelta64`), `lat`, `lon` and one data variable per output
+variable, normalised as for FourCastNet 3. The `input_digest` is the SHA-256 of `static_digest` as ASCII text
+followed by the bytes of every array the source returned, in the order asked. The seed is recorded by the pack and
+not given to the model, which takes none. The device is `"cuda"`.
+
+`GfsEngine.forecast`: `source(np.array([start], dtype="datetime64[ns]"), <the leads 6, 12, ... nsteps * 6 hours as
+timedelta64[h]>, <the output variables>)` gives one `xr.DataArray` with the dimensions `time`, `lead_time`,
+`variable`, `lat`, `lon`. The `input_digest` is the SHA-256 of `numpy.ascontiguousarray(values).tobytes()` of that
+array. The dataset has one data variable per output variable (`da.sel(variable=name, drop=True)`), normalised as
+above. The device is `"cpu"`. A `nsteps` below one is a `ValueError` in both new engines.
+
+The weights file of AIFS is a Python pickle, which earth2studio loads as such: it can run code. Take it only from the
+publisher's repository; the docstring of `load_engine` says so in one sentence.
+
+Tests (tag PACK), all offline: a request for each model and each of its variables, with a made-up engine, gives four
+files that load with honua-fire; `honua_fire.fit` passes the AIFS plan against the shipped card `aifs_single_1_1` for a
+contract after its training years and fails it for one inside them; the `gfs` plan names no card, no weights and the
+source `gfs`; each refusal above, `run` given weights for `gfs` and none for a card model among them; `GfsEngine` with
+a made-up source (a small `xr.DataArray`) returns the dataset and the digest of known bytes; `load_engine` refuses an
+unknown model, `gfs` with weights and a card model without, each before any heavy import. The tests of version 11 stay,
+with the request key added. `AifsEngine.forecast` cannot run offline; it is run on the GPU by the outside checker.
+
 ## Changes in version 11
 
 Stage 8c, from the first run on a GPU and from a survey of how others check agents' results: the weights are named by
@@ -559,3 +675,8 @@ the total.
 ## Changes in version 10
 
 Stage 8b: the modules `fire_weather.py` and `engine.py`, the tag PACK. The package declares no new dependency.
+
+## Changes in version 12
+
+Stage 8d: the request names its model; `MODELS` replaces three constants; `AifsEngine` and `GfsEngine`; `load_engine`
+takes the model first; `d2m` and `tp06`. Stale text of version 11 corrected: one ceiling line and "the three files".
