@@ -11,6 +11,7 @@ import yaml
 from honua_fire import bundle as hf_bundle
 from honua_fire import contract as hf_contract
 from honua_fire import predictions as hf_predictions
+from honua_fire import priorwork as hf_priorwork
 from honua_fire import run as hf_run
 from honua_fire import steps
 from honua_fire.bundle import NOT_SHOWN, BundleError, Level, Receipt, replay_bundle
@@ -22,6 +23,7 @@ from honua_fire.workspace import open_workspace
 
 from honua_nvidia.gkb import CLAIM_NAMESPACE, GKB_SCHEMA, claim_artifact, claim_extension
 
+_REGISTER_DIR = Path(__file__).resolve().parent / "fixtures" / "register_example"
 _RERUNS = (
     ("rerun_control.json", "rerun_control.parquet"),
     ("rerun_mirror.json", "rerun_mirror.parquet"),
@@ -76,7 +78,12 @@ def _make_demo_bundle(
     write_demo(ws, case)
     if not synthetic:
         _clear_synthetic_flag(workspace_dir)
-    session = steps.Session(workspace=ws, policy=default_policy())
+    policy = (
+        default_policy()
+        if synthetic
+        else default_policy().model_copy(update={"register_dir": str(_REGISTER_DIR)})
+    )
+    session = steps.Session(workspace=ws, policy=policy)
     steps.declare(session, "contract.json", at=datetime(2024, 8, 1, 1, 0, tzinfo=UTC))
     steps.check_fit(session, "contract.json", "plan.json")
     steps.evaluate(
@@ -108,7 +115,18 @@ def _make_demo_bundle(
 
 def _clear_synthetic_flag(workspace_dir: Path) -> None:
     ct = hf_contract.load_contract(workspace_dir / "contract.json")
-    ct_real = ct.model_copy(update={"synthetic": False})
+    prior = hf_priorwork.PriorWork(
+        register_digest=hf_priorwork.register_digest(_REGISTER_DIR),
+        register_version=2,
+        parts=(hf_priorwork.PriorPart(part=ct.question, verdict="not_found"),),
+        search=hf_priorwork.SearchRecord(
+            searched_at="2026-12-18",
+            queries=("demo",),
+            searched_by="test-fixture",
+        ),
+    )
+    assert hf_priorwork.check_prior_work(prior, _REGISTER_DIR) == ()
+    ct_real = ct.model_copy(update={"synthetic": False, "prior_work": prior})
     (workspace_dir / "contract.json").write_text(f"{ct_real.canonical_json()}\n", encoding="utf-8")
 
     for rec_name in ("record.json", "rerun_control.json", "rerun_mirror.json", "rerun_draw.json"):

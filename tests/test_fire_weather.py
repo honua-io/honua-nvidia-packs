@@ -36,6 +36,13 @@ from honua_fire.fit import check_fit
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import default_policy, file_sha256
 from honua_fire.predictions import make_predictions, read_predictions, write_predictions
+from honua_fire.priorwork import (
+    PriorPart,
+    PriorWork,
+    SearchRecord,
+    check_prior_work,
+    register_digest,
+)
 from honua_fire.run import load_run_plan, load_run_record
 from honua_fire.sources import load_source_cards
 
@@ -66,6 +73,7 @@ from honua_nvidia.fire_weather import (
 VALID_WEIGHTS_SHA = "a" * 64
 VALID_INPUT_DIGEST = "b" * 64
 FIXED_NOW = datetime(2026, 7, 1, 12, 0, 0, tzinfo=UTC)
+_REGISTER_DIR = Path(__file__).resolve().parent / "fixtures" / "register_example"
 
 
 def _request_doc(**overrides: Any) -> dict[str, Any]:
@@ -189,8 +197,20 @@ class _FakeEngine:
 
 def _sample_contract(cluster_ids: tuple[str, ...]) -> Contract:
     cd = cluster_digest(cluster_ids)
+    prior = PriorWork(
+        register_digest=register_digest(_REGISTER_DIR),
+        register_version=2,
+        parts=(PriorPart(part="temperature forecast improvement", verdict="not_found"),),
+        search=SearchRecord(
+            searched_at="2026-12-18",
+            queries=("fourcastnet3", "t2m"),
+            searched_by="test-fixture",
+        ),
+    )
+    assert check_prior_work(prior, _REGISTER_DIR) == ()
     return Contract(
         schema_version=SCHEMA_VERSION,
+        prior_work=prior,
         contract_id="fcn3-t2m-study",
         study_id="fire-weather-check",
         question="Does FCN3 improve 2m temperature RMSE over baseline?",
