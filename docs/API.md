@@ -689,3 +689,59 @@ takes the model first; `d2m` and `tp06`. Stale text of version 11 corrected: one
 ## Changes in version 13
 
 Stage 8d, fix 1: the array type AIFS returns on a GPU, and two offline tests that stand in for the GPU.
+
+## Changes in version 14
+
+Stage T2. The owner wants to watch what agents do. A scored session can now be written as a log in the format of Inspect (the
+UK AI Security Institute's open evaluation framework, MIT licence), so that its viewer and tools can open it. No dependency is
+added: the log is the format's JSON form, written with the standard library. The checker reads every log back with Inspect's own
+`read_eval_log`. Nothing gym.py or gym_server.py does changes.
+
+## sessionlog.py (a session as an Inspect log; tag GYM) **(v14)**
+
+```python
+LOG_VERSION = 2
+SCORER = "honua_fire_gym"
+
+def session_log(task: Task, calls: Sequence[Call], final_text: str, score: Score, *,
+                started: datetime, finished: datetime, model: str, session_id: str) -> dict[str, Any]
+def write_session_log(path: Path, log: Mapping[str, Any]) -> None
+```
+
+Ceiling 110 lines. The module imports gym.py and the standard library only; no clock, no network, no randomness.
+
+`session_log` refuses, with `ValueError`: a `started` or `finished` that is not aware, or `finished` before `started`; a `model`
+or `session_id` that is not text or is blank; a `score.trace` whose length is neither zero nor the number of calls. It returns
+exactly this mapping (`S` is `started` and `F` is `finished`, each in UTC as `isoformat()` text; `n` counts calls from 0):
+
+```
+{"version": 2,
+ "status": "success",
+ "eval": {"created": S, "task": "honua-fire-gym/" + task.task_id, "task_id": task.task_id, "run_id": session_id,
+          "eval_id": session_id, "dataset": {"name": TASK_SCHEMA, "samples": 1}, "model": model, "config": {},
+          "metadata": {"tool": "honua-nvidia-packs", "demo": task.demo}},
+ "plan": {"name": "agent-session", "steps": []},
+ "results": {"total_samples": 1, "completed_samples": 1,
+             "scores": [{"name": SCORER, "scorer": SCORER, "metrics": {"mean": {"name": "mean", "value": score.reward}}}]},
+ "stats": {"started_at": S, "completed_at": F},
+ "invalidated": false,
+ "samples": [{"id": task.task_id, "epoch": 1, "input": task.prompt, "target": task.verdict,
+   "messages": [ {"role": "user", "content": task.prompt},
+                 then for each call n, two messages:
+                 {"role": "assistant", "content": "", "tool_calls": [{"id": "call-<n>", "function": call.tool,
+                                                                      "arguments": dict(call.arguments), "type": "function"}]},
+                 {"role": "tool", "content": <"ok", or "refused: " + the error name of the trace, or "not run" when the trace is empty>,
+                  "tool_call_id": "call-<n>", "function": call.tool},
+                 and last {"role": "assistant", "content": final_text} ],
+   "output": {"model": model, "choices": [{"message": {"role": "assistant", "content": final_text}, "stop_reason": "stop"}]},
+   "scores": {SCORER: {"value": score.reward, "answer": score.verdict or "", "explanation": ", ".join(score.reasons),
+                       "metadata": {"reasons": list(score.reasons)}}},
+   "metadata": {"trace": [[tool, error or None] for each pair of score.trace]}}]}
+```
+
+A `final_text` that is not text is logged as the empty string. The log says what the scorer saw: the calls, whether each was
+refused when the scorer ran it again, the final answer and the score. It does not hold the agent's reasoning or the tools' full
+results, which the scorer never sees.
+
+`write_session_log` writes `json.dumps(log, sort_keys=True, ensure_ascii=False, allow_nan=False)` and a line feed, as UTF-8, to
+`path`, created exclusively. It refuses a path that does not end in `.json` and a log whose `version` is not `LOG_VERSION`.
