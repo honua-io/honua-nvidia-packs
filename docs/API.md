@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 15; the sections "Changes in version 14" and "Changes in version 15" at the end say what is newer than the text below. Through version 13 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v13)** is new since version 12, **(v12)** since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 16; the sections "Changes in version 14", "15" and "16" at the end say what is newer than the text below. Through version 13 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v13)** is new since version 12, **(v12)** since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
@@ -22,7 +22,9 @@ src/honua_nvidia/fire_weather.py  the fire-weather pack the server's harness cal
 src/honua_nvidia/engine.py        FourCastNet 3 through earth2studio                 (v10)
 src/honua_nvidia/data/gkb/        the claim schema and its manifest, of the standard (v4: listed)
 src/honua_nvidia/data/gym/        the tasks, of the standard                        (v5)
+src/honua_nvidia/sessionlog.py    a session as an Inspect log                       (v14)
 tests/claims_allow.toml           backing for numbers in your text
+tests/fixtures/                   small files your tests read                       (v15)
 tests/standard/                   the checker's files
 tests/test_*.py                   your tests
 ```
@@ -765,6 +767,7 @@ Where this section disagrees with earlier text, this section holds. Ceilings: `f
   called. The record's `weights_sha256` is the card's hash (the checkpoint file's own SHA-256), no longer the digest of the
   archive listing. So `honua_fire.fit.check_fit_record` on a record this package writes for AIFS passes `fit.model`.
 - `load_engine` calls `_require_cuda()` before it opens the archive, so a machine with no GPU leaves no `model` folder behind.
+- **(v16: see the last section; a hash alone is not enough.)**
 - A `FileExistsError` from `load_engine` becomes a failed result in `execute`, like a `ValueError`.
 
 ### The record says which input times were read
@@ -811,3 +814,22 @@ that use it, as `GFS_FX` already is. A long run no longer fills the disk and two
 4. The constructor arguments of every data source (`cache=False`).
 5. `code_digest` changes when any one of the three files changes (monkeypatched paths), and equals a hand-computed value.
 6. Each smaller refusal above.
+
+## Changes in version 16
+
+Version 15 accepted an archive when ANY file in it had the card's hash. The model library opens its checkpoint by NAME and
+unpickles it, so a bad file under that name could ride beside a good copy under another. This version ties the two together.
+
+- engine.py: `checkpoint_sha256(archive: Path, name: str, expected: str) -> str`. `name` is the path of the checkpoint inside the
+  archive after leading `./` is removed. It returns `expected` only when the regular member `name` exists and has that SHA-256;
+  otherwise `ValueError("the weights archive's <name> does not have the SHA-256 the model card gives")`, the same message when the
+  member is absent.
+- It also refuses an archive that holds any OTHER regular member whose name, lower-cased, ends in `.ckpt`, `.pt`, `.pth`, `.pkl`,
+  `.pickle`, `.bin`, `.joblib`, `.dill`, `.zip` or `.tar`: `ValueError("the weights archive holds another loadable file: <name>")`.
+- fire_weather.py: `Model` gains the field `checkpoint: str | None`, after `licence`: `"aifs-single-mse-1.1.ckpt"` for
+  `aifs_single_1_1` (the name earth2studio 1.0.0 opens and the publisher's repository uses), `None` for the two others. For a
+  model with a card and no `checkpoint`, `execute` returns
+  `GpResult.failed("Model card <id> gives no weights hash; the model cannot be run.")`, as for a card without a hash.
+- Tests: the good checkpoint under another name beside a bad file under the right name is refused and nothing is unpacked; a second
+  `.ckpt` beside the right one is refused; the publisher's layout (the checkpoint, README.md, two `.yaml`, a notebook, `assets/`)
+  passes, with and without leading `./`.
