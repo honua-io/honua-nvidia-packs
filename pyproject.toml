@@ -1,52 +1,77 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "honua-nvidia-packs"
-version = "0.2.0"
-description = "Open-source NVIDIA GeoNeMo & GPU Geoprocessing Job Packs for Honua Server (AWS Batch Managed GPU)"
+version = "0.4.0"
+description = "Compute adapters that run NVIDIA models and hand output files to honua-fire."
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
+authors = [
+    { name = "Mike McDougall", email = "mike@honua.io" },
+]
 dependencies = [
-  "numpy>=1.26",
-  "pandas>=2.1",
-  "rasterio>=1.4",
-  "geopandas>=1.0",
-  "shapely>=2.0",
-  "pyproj>=3.6",
-  "pyarrow>=16.0",
+    "honua-fire",
+    "xarray>=2024.1",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
-gpu = [
-  "torch>=2.3",
-]
-stac = [
-  "pystac-client>=0.8",
-  "requests>=2.32",
-]
 dev = [
-  "pytest>=8.3",
-  "ruff>=0.6",
-  "torch>=2.3",
+    "pytest>=8.3",
+    "ruff>=0.6",
+    "mypy>=1.11",
+]
+gym = [
+    "nemo-gym>=0.7,<0.8; python_version >= '3.14'",
 ]
 
-[project.scripts]
-honua-nvidia-runner = "packs.common.contract:cli_main"
+[tool.uv]
+environments = ["sys_platform == 'linux'"]
+
+[tool.uv.sources]
+honua-fire = { path = "../honua-fire", editable = false }
 
 [tool.hatch.build.targets.wheel]
-packages = ["packs"]
+packages = ["src/honua_nvidia"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+filterwarnings = [
+    'ignore:^The opentelemetry\._logs module is deprecated since version 1\.46\.0 and will be removed in a future release\. Use opentelemetry\.logs instead\.$:DeprecationWarning:^wandb\.analytics\.opentelemetry\.opentelemetry_proxy$',
+]
 
 [tool.ruff]
-line-length = 120
+line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "W"]
-ignore = ["E501"]
+select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+ignore = ["UP037"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-statements = 60
+
+[tool.ruff.lint.isort]
+known-first-party = ["honua_nvidia"]
+
+[tool.mypy]
+strict = true
+files = ["src/honua_nvidia"]
+
+[[tool.mypy.overrides]]
+module = ["honua_sdk", "honua_sdk.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["nemo_gym", "nemo_gym.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["earth2studio", "earth2studio.*", "torch"]
+ignore_missing_imports = true

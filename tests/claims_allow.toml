@@ -1,0 +1,21 @@
+[[number]]
+file = "src/honua_nvidia/gkb.py"
+text = "1.0"
+cited = "GeoNeMo knowledge base artifact schema version constant in artifacts.py"
+where = "https://github.com/NVIDIA/GeoNeMo/blob/main/contracts/client/src/geonemo/client/artifacts.py"
+
+[[number]]
+file = "src/honua_nvidia/gkb.py"
+text = "0,127"
+cited = "GeoNeMo artifact_id and project_id maximum length pattern in artifacts.py"
+where = "https://github.com/NVIDIA/GeoNeMo/blob/main/contracts/client/src/geonemo/client/artifacts.py"
+
+[[fallback]]
+file = "src/honua_nvidia/gym.py"
+line_contains = "except ValueError:"
+why = "Step refusal returns the BAD_CALL reason code with zero reward per docs/API.md"
+
+[[fallback]]
+file = "src/honua_nvidia/gym.py"
+line_contains = "except (ValueError, OSError):"
+why = "Answer file or check_report refusal records the ANSWER_UNSUPPORTED reason code per docs/API.md"

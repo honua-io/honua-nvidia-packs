@@ -1,0 +1,359 @@
+{
+  "read_on": "2026-12-15",
+  "source": "honua-server docker/worker-customcode-python/harness/honua_customcode_harness/context.py",
+  "source_sha256": "ccbe9f316f760d47487b242b953a893a2daf34b569824c13313959657b887b41",
+  "surface": {
+    "Artifact": {
+      "bases": [],
+      "constants": {},
+      "decorators": [
+        "dataclass(frozen=True)"
+      ],
+      "fields": {
+        "name": {
+          "annotation": "str",
+          "has_default": false
+        },
+        "path": {
+          "annotation": "Path",
+          "has_default": false
+        },
+        "size_bytes": {
+          "annotation": "int",
+          "has_default": false
+        }
+      },
+      "methods": {}
+    },
+    "CancellationToken": {
+      "bases": [],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {
+        "__init__": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        },
+        "cancel": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        },
+        "is_cancelled": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [
+            "property"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "bool"
+        },
+        "raise_if_cancelled": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        }
+      }
+    },
+    "GpContext": {
+      "bases": [],
+      "constants": {},
+      "decorators": [
+        "dataclass(frozen=True)"
+      ],
+      "fields": {
+        "cancellation": {
+          "annotation": "CancellationToken",
+          "has_default": false
+        },
+        "client": {
+          "annotation": "'HonuaClient | None'",
+          "has_default": false
+        },
+        "inputs": {
+          "annotation": "Mapping[str, Path]",
+          "has_default": false
+        },
+        "log": {
+          "annotation": "Logger",
+          "has_default": false
+        },
+        "output": {
+          "annotation": "OutputSink",
+          "has_default": false
+        },
+        "params": {
+          "annotation": "Mapping[str, Any]",
+          "has_default": false
+        },
+        "progress": {
+          "annotation": "ProgressReporter",
+          "has_default": false
+        },
+        "workdir": {
+          "annotation": "Path",
+          "has_default": true
+        }
+      },
+      "methods": {}
+    },
+    "GpResult": {
+      "bases": [],
+      "constants": {},
+      "decorators": [
+        "dataclass(frozen=True)"
+      ],
+      "fields": {
+        "message": {
+          "annotation": "str | None",
+          "has_default": true
+        },
+        "status": {
+          "annotation": "str",
+          "has_default": false
+        }
+      },
+      "methods": {
+        "failed": {
+          "annotations": {
+            "message": "str"
+          },
+          "args": [
+            "cls",
+            "message"
+          ],
+          "decorators": [
+            "classmethod"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "'GpResult'"
+        },
+        "ok": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [
+            "property"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "bool"
+        },
+        "succeeded": {
+          "annotations": {
+            "message": "str | None"
+          },
+          "args": [
+            "cls",
+            "message"
+          ],
+          "decorators": [
+            "classmethod"
+          ],
+          "defaults": 1,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "'GpResult'"
+        }
+      }
+    },
+    "GpStatus": {
+      "bases": [],
+      "constants": {
+        "FAILED": "'failed'",
+        "SUCCEEDED": "'succeeded'"
+      },
+      "decorators": [],
+      "fields": {},
+      "methods": {}
+    },
+    "JobCancelled": {
+      "bases": [
+        "RuntimeError"
+      ],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {}
+    },
+    "Logger": {
+      "bases": [
+        "Protocol"
+      ],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {
+        "info": {
+          "annotations": {
+            "message": "str"
+          },
+          "args": [
+            "self",
+            "message"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        },
+        "warn": {
+          "annotations": {
+            "message": "str"
+          },
+          "args": [
+            "self",
+            "message"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        }
+      }
+    },
+    "OutputSink": {
+      "bases": [],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {
+        "__init__": {
+          "annotations": {
+            "max_total_bytes": "int"
+          },
+          "args": [
+            "self"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [
+            "max_total_bytes"
+          ],
+          "returns": "None"
+        },
+        "add_artifact": {
+          "annotations": {
+            "name": "str",
+            "path": "str | os.PathLike[str]"
+          },
+          "args": [
+            "self",
+            "name",
+            "path"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "Artifact"
+        },
+        "artifacts": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [
+            "property"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "tuple[Artifact, ...]"
+        },
+        "max_total_bytes": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [
+            "property"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "int"
+        },
+        "total_bytes": {
+          "annotations": {},
+          "args": [
+            "self"
+          ],
+          "decorators": [
+            "property"
+          ],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "int"
+        }
+      }
+    },
+    "OutputSizeExceeded": {
+      "bases": [
+        "RuntimeError"
+      ],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {}
+    },
+    "ProgressReporter": {
+      "bases": [
+        "Protocol"
+      ],
+      "constants": {},
+      "decorators": [],
+      "fields": {},
+      "methods": {
+        "report": {
+          "annotations": {
+            "pct": "float",
+            "phase": "str"
+          },
+          "args": [
+            "self",
+            "pct",
+            "phase"
+          ],
+          "decorators": [],
+          "defaults": 0,
+          "kw_defaults": 0,
+          "kwonly": [],
+          "returns": "None"
+        }
+      }
+    }
+  }
+}

@@ -1,32 +1,21 @@
 # honua-nvidia-packs
 
-Open-source (**Apache-2.0**) NVIDIA `GeoNeMo` GPU Geoprocessing Job Packs for **Honua Server** running on **AWS Batch Managed GPU** (`RuntimeProfiles.NvidiaGpu`, scale-to-zero `min_vcpus = 0`, zero standalone EC2 servers).
+`honua-nvidia-packs` provides the `honua_nvidia` compute package that runs NVIDIA and ECMWF weather models and hands their output to `honua-fire` as plain files. It contains no scoring, statistics, or claims; those live in `honua-fire`.
 
-## What's Inside
+The runtime dependencies are `honua-fire` (resolved from `../honua-fire`), `xarray`, and `numpy`, with an optional `gym` extra (`nemo-gym` on Python 3.14 or later). The package holds the job contract (`contract`), GeoNeMo knowledge-base entries (`gkb`), station sampling (`earth2`), agent session scoring and its NeMo Gym resources server (`gym`, `gym_server`), Inspect evaluation log export (`sessionlog`), the fire-weather pack (`fire_weather`), and its forecast engines (`engine`).
 
-- **`worker-nvidia-geoai/Dockerfile`** — CUDA + Python + NVIDIA `GeoNeMo` (`packs/clay` + `packs/sentinel`) + GDAL + `s5cmd` (S3 model weight sync to local `/work/models`) running non-root (`uid 1001`) with `AWS_EC2_METADATA_DISABLED=true`.
-- **`packs/wildfire_burn_impact/`** — Declarative `pack.json` + `execute(context: GpContext) -> GpResult` tool fusing NVIDIA GeoNeMo Clay foundation-model embeddings with Sentinel-2 spectral dNBR (`0.65 Clay + 0.35 dNBR`), spatial joins against **Maui County TMK Parcels** (`sliver_edge_flag` `<10%` / `<5m`) and building footprints, and **3-layer drill-down provenance** (`trace.json` + `provenance.json` + feature-level lineage columns).
-- **`poc/lahaina_2023/`** — Verified AWS Open Data Earth Search STAC (`S2A_4QGJ_20230803_0_L2A` vs `S2A_4QGJ_20230813_0_L2A`, `us-west-2`), real Maui TMK parcel seeder, local runner, and USGS/MTBS IoU scorecard evaluator.
-- **`poc/viewer/`** — `@honua/sdk-js` + MapLibre **Impact Intelligence Dashboard** using `<honua-swipe-control>`, `@honua/sdk-js/exploration`, cross-filtered totals/charts, and the Click-to-Identify Provenance Inspector.
-- **`packs/gpu_raster_ops/`** — Tiled PyTorch CUDA/CPU raster and terrain geoprocessing pack (`surface.hillshade`, `surface.viewshed`, `raster.zonal-statistics`) with strict NoData propagation, single-pass COG compression, and 3-layer provenance.
-- **`poc/aws_batch/`** — Ready-to-run AWS Batch Managed GPU bootstrap & job submission scripts for Spot GPU queues (`us-west-2`; configure via `AWS_ACCOUNT_ID`).
+Earlier demos and experiments from before the rebuild are kept at the git tag `archive-2026-12-14-czu`.
 
-## Quickstart (Offline Unit Tests)
+## Model weights and licences
 
-```bash
-uv venv .venv
-uv pip install --python .venv/bin/python -e ".[dev]"
-.venv/bin/pytest -v
-```
+No model weights are stored in this repository. AIFS weights are published by ECMWF under CC-BY-4.0 and are a Python pickle; they are loaded only after the checkpoint SHA-256 matches the model card. FourCastNet 3 cannot be run until its model card carries a weights hash.
 
-## Quickstart (`@honua/sdk-js` Impact Intelligence Dashboard)
+## Offline checks
 
 ```bash
-cd poc/viewer
-npm install
-npm run dev
+UV_OFFLINE=1 uv sync --extra dev
+UV_OFFLINE=1 uv run pytest -q
+UV_OFFLINE=1 uv run ruff check src tests
+UV_OFFLINE=1 uv run ruff format --check src tests
+UV_OFFLINE=1 uv run mypy
 ```
-
-## License
-
-Apache License 2.0 — see [LICENSE](./LICENSE).

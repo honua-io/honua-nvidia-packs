@@ -1,0 +1,110 @@
+# Standard file, owned by the outside checker. Commit unchanged.
+stage = 7
+package_root = "src/honua_nvidia"
+total_ceiling = 2500
+
+[ceilings]
+"__init__.py" = 40
+"contract.py" = 260
+"gkb.py" = 220
+"earth2.py" = 300
+"gym.py" = 250
+"gym_server.py" = 120
+"fire_weather.py" = 415
+"engine.py" = 290
+"sessionlog.py" = 150
+
+[active]
+modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_server.py", "fire_weather.py", "engine.py", "sessionlog.py"]
+
+[api]
+"__init__.py" = ["__version__"]
+"contract.py" = [
+  "GpStatus", "GpResult", "Artifact", "OutputSink", "OutputSizeExceeded", "ProgressReporter", "Logger",
+  "CancellationToken", "JobCancelled", "GpContext", "local_context",
+]
+"gkb.py" = ["CLAIM_NAMESPACE", "GKB_SCHEMA", "claim_extension", "claim_artifact"]
+"earth2.py" = ["Station", "Sample", "unit_id", "wind_speed", "sample", "to_predictions"]
+"gym.py" = ["TASK_SCHEMA", "ORDER", "Task", "Call", "Score", "load_tasks", "read_response", "score"]
+"gym_server.py" = ["SCORED_AT", "FireVerifyRequest", "FireVerifier", "FireResourcesServerConfig", "FireResourcesServer", "VERIFIER_FIXTURE"]
+"fire_weather.py" = ["REQUEST_SCHEMA", "STEP_HOURS", "MODELS", "UNITS", "ARTIFACTS", "WEIGHTS_INPUT", "Model", "Request", "Forecast", "Engine", "parse_request", "run", "execute", "verify_rerun"]
+"sessionlog.py" = ["LOG_VERSION", "SCORER", "session_log", "write_session_log"]
+"engine.py" = ["Earth2Engine", "AifsEngine", "GfsEngine", "load_engine", "archive_digest", "checkpoint_sha256"]
+
+[constants]
+
+[constants."gkb.py"]
+CLAIM_NAMESPACE = "honua.fire-claim/v1"
+GKB_SCHEMA = "1.0"
+
+[constants."sessionlog.py"]
+LOG_VERSION = 2
+SCORER = "honua_fire_gym"
+
+[constants."gym.py"]
+TASK_SCHEMA = "honua.fire-gym-task/v1"
+
+[constants."fire_weather.py"]
+REQUEST_SCHEMA = "honua.nvidia.fire-weather-request/v2"
+STEP_HOURS = 6
+WEIGHTS_INPUT = "model_weights"
+ARTIFACTS = ["predictions.parquet", "plan.json", "record.json", "request.json"]
+
+[data]
+[data.files]
+"data/gkb/honua.fire-claim-v1.schema.json" = "8e24236b6d8bbf62b7c039e0c5c699a4e55034b5d4a56d62aa90832274f755a4"
+"data/gkb/manifest.yaml" = "74af1e1e2ca265c4be9dbfb3ef95806f4ea2c41bd15ce6b045862ab49c62d356"
+"data/gym/tasks.json" = "998d7c7a90b23aa679f51e3919430b93288d5bb560fe4342845febec94194919"
+"data/gym/verifier_cases.jsonl" = "249ac16efd84eb6f0709932a682a6c76cdcfc854c363a40b172c36eee4304fe9"
+
+[tooling]
+line_length = 100
+ruff_select = ["E", "F", "I", "W", "UP", "B", "BLE", "C90", "PLR0915"]
+ruff_never_ignored = ["E501", "E702", "BLE001", "C901", "PLR0915", "F401", "F841"]
+max_complexity = 12
+max_statements = 60
+max_inline_suppressions = 3
+mypy_override_keys = ["module", "ignore_missing_imports"]
+
+[dependencies]
+allowed = ["honua-fire", "xarray", "numpy", "nemo-gym", "pytest", "ruff", "mypy"]
+
+[imports]
+forbidden = [
+  "pickle", "cPickle", "dill", "joblib", "cloudpickle", "marshal", "shelve",
+  "subprocess", "pty", "multiprocessing", "ctypes",
+  "importlib.util", "importlib.machinery", "runpy", "imp",
+  "packs", "pyretechnics", "pandas", "sklearn",
+]
+network = [
+  "socket", "ssl", "http", "urllib.request", "urllib3", "requests", "httpx", "aiohttp",
+  "ftplib", "smtplib", "websockets", "boto3", "botocore", "fsspec", "s3fs", "gcsfs",
+]
+network_allowed_in = []
+forbidden_calls = [
+  "eval", "exec", "compile", "__import__", "os.system", "os.popen", "importlib.import_module",
+]
+
+[wording]
+words = [
+  "verified", "validated", "audited", "certified", "production-ready", "bit-for-bit",
+  "quantitatively",
+]
+scope = ["README.md", "AGENTS.md", "pyproject.toml", "docs/**/*.md", "src/**/*", "skills/**/*"]
+exclude = []
+
+[numbers]
+scope = ["README.md", "docs/**/*.md", "src/**/*.py", "skills/**/*"]
+exclude = ["docs/API.md"]
+ignore_after = ["python", "section", "sections", "version", "stage"]
+value_roots = ["tests/standard/scope.toml", "pyproject.toml"]
+
+[rule_tags]
+rules = 13
+other = ["SEAM", "TOOL", "JOB", "GKB", "E2", "GYM", "PACK"]
+
+[no_fallback]
+calls = [
+  "nan_to_num", "fillna", "ffill", "bfill", "interpolate", "nanmean", "nansum", "nanmedian",
+  "nanstd", "nanvar", "nanmin", "nanmax", "nanquantile", "nanpercentile", "dropna",
+]
