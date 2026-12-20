@@ -10,9 +10,9 @@ total_ceiling = 2500
 "earth2.py" = 300
 "gym.py" = 250
 "gym_server.py" = 120
-"fire_weather.py" = 380
-"engine.py" = 260
-"sessionlog.py" = 110
+"fire_weather.py" = 415
+"engine.py" = 290
+"sessionlog.py" = 150
 
 [active]
 modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_server.py", "fire_weather.py", "engine.py", "sessionlog.py"]
@@ -29,7 +29,7 @@ modules = ["__init__.py", "contract.py", "gkb.py", "earth2.py", "gym.py", "gym_s
 "gym_server.py" = ["SCORED_AT", "FireVerifyRequest", "FireVerifier", "FireResourcesServerConfig", "FireResourcesServer", "VERIFIER_FIXTURE"]
 "fire_weather.py" = ["REQUEST_SCHEMA", "STEP_HOURS", "MODELS", "UNITS", "ARTIFACTS", "WEIGHTS_INPUT", "Model", "Request", "Forecast", "Engine", "parse_request", "run", "execute", "verify_rerun"]
 "sessionlog.py" = ["LOG_VERSION", "SCORER", "session_log", "write_session_log"]
-"engine.py" = ["Earth2Engine", "AifsEngine", "GfsEngine", "load_engine", "archive_digest"]
+"engine.py" = ["Earth2Engine", "AifsEngine", "GfsEngine", "load_engine", "archive_digest", "checkpoint_sha256"]
 
 [constants]
 

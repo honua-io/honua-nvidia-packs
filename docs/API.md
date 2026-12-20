@@ -1,6 +1,6 @@
 # honua-nvidia-packs: what to build
 
-Version 13 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v13)** is new since version 12, **(v12)** since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
+Version 15; the sections "Changes in version 14" and "Changes in version 15" at the end say what is newer than the text below. Through version 13 (stages 7a, 7c, 7b, 9a, 7d, 9b, 7e, 8b, 8c and 8d). Text marked **(v13)** is new since version 12, **(v12)** since version 11, **(v11)** since version 10; **(v10)** to **(v2)** mark what those versions brought. This file belongs to the outside checker. Commit it unchanged.
 
 The package is `honua_nvidia`, under `src/honua_nvidia/`. It is the compute side: it runs NVIDIA models and hands
 their output to `honua-fire` as plain files. It holds eight modules **(v10; the list under Layout is the rule)**, among them: the job contract (stage 7a), entries for the
@@ -745,3 +745,69 @@ results, which the scorer never sees.
 
 `write_session_log` writes `json.dumps(log, sort_keys=True, ensure_ascii=False, allow_nan=False)` and a line feed, as UTF-8, to
 `path`, created exclusively. It refuses a path that does not end in `.json` and a log whose `version` is not `LOG_VERSION`.
+
+## Changes in version 15
+
+Stage A1. An outside review of the whole package, and of the scripts that ran it on GPU machines, found defects that no test
+caught, because no test checked a record this package wrote against honua-fire's own record checks. This version fixes them.
+Where this section disagrees with earlier text, this section holds. Ceilings: `fire_weather.py` 415 (was 380), `engine.py`
+290 (was 260), `sessionlog.py` 150 (was 110). `__version__` becomes `0.4.0`.
+
+### Weights are checked against the model card before anything is unpacked or loaded
+
+- New in engine.py: `checkpoint_sha256(archive: Path, expected: str) -> str`. It reads the tar as `archive_digest` does, with
+  the same refusals, and returns `expected` when a regular member of the archive has that SHA-256. Otherwise it raises
+  `ValueError("no file in the weights archive has the SHA-256 the model card gives")`. `expected` that is not 64 lower-case
+  hex characters is refused.
+- `execute`, for a model with a card: load the card with `honua_fire.modelcards.load_model_cards()`. When the card's
+  `weights.sha256` is `None`, return `GpResult.failed("Model card <id> gives no weights hash; the model cannot be run.")`.
+  Otherwise call `checkpoint_sha256(weights, that hash)`; a `ValueError` becomes a failed result. Only then is `load_engine`
+  called. The record's `weights_sha256` is the card's hash (the checkpoint file's own SHA-256), no longer the digest of the
+  archive listing. So `honua_fire.fit.check_fit_record` on a record this package writes for AIFS passes `fit.model`.
+- `load_engine` calls `_require_cuda()` before it opens the archive, so a machine with no GPU leaves no `model` folder behind.
+- A `FileExistsError` from `load_engine` becomes a failed result in `execute`, like a `ValueError`.
+
+### The record says which input times were read
+
+- `Forecast` gains `data_from: datetime` and `data_to: datetime` (both with a time zone, `data_from <= data_to`), set by the
+  engine: the earliest and the latest valid time of the input states it fetched. `GfsEngine` and `Earth2Engine` give the
+  start time for both. `AifsEngine` gives the earliest of its input lead times (six hours before the start) and the start.
+- `run` writes them into the record's `InputUse` in place of the start time. A forecast whose two times lack a time zone or
+  are out of order is refused with `ValueError`.
+
+### No shared download cache
+
+`load_engine` builds every earth2studio data source with `cache=False`: `ARCO(cache=False, verbose=False)` for both models
+that use it, as `GFS_FX` already is. A long run no longer fills the disk and two jobs on one machine share nothing.
+
+### The code digest covers the three files that decide a prediction
+
+`code_digest` is the SHA-256 of the UTF-8 text made of one line `<name> <sha256 of the file>` + newline for each of
+`earth2.py`, `engine.py`, `fire_weather.py`, in that order. `verify_rerun`'s "code differs" guard uses the same value.
+
+### Smaller refusals
+
+- `read_response` (gym.py) and `parse_request` (fire_weather.py) treat a `RecursionError` from the JSON parser as they treat
+  a `ValueError`: a bad response scores 0.0 with `honua_fire:bad_response`; a bad request is a failed result.
+- gkb.py refuses a URI holding any character for which `str.isprintable()` is false.
+- `run` refuses a request whose station longitudes, on the scale from -180 to 180, span more than 180 degrees: the plan's
+  area cannot state a box across the date line. The message names the span.
+
+### Formatting, documents
+
+- `sessionlog.py` is formatted like every other file; `uv run ruff format --check src tests` passes and is a CHECK command.
+- README: the runtime dependencies as pyproject states them; what the package holds now; a section "Model weights and
+  licences": no weights are in the repository; AIFS weights are published by ECMWF under CC-BY-4.0 and are a pickle, loaded
+  only after the hash check above; FourCastNet 3 cannot be run until its card carries a hash.
+- The Layout section of this file lists `sessionlog.py` and `tests/fixtures/`.
+
+### Tests this version requires (the gap the review found)
+
+1. A record written by `run` with a fake AIFS engine and the real model card passes `honua_fire.fit.check_fit_record` on
+   `fit.model`, and `honua_fire.asof` accepts its input times; the same with a wrong hash fails.
+2. `execute` with an archive that lacks the card's checkpoint returns a failed result and creates no `model` folder; with a
+   card hash of `None` likewise.
+3. `data_from` and `data_to` of the record for each of the three engines, the AIFS one six hours before the start.
+4. The constructor arguments of every data source (`cache=False`).
+5. `code_digest` changes when any one of the three files changes (monkeypatched paths), and equals a hand-computed value.
+6. Each smaller refusal above.
