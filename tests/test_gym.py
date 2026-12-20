@@ -211,6 +211,20 @@ def test_read_response_refuses_malformed_inputs(bad_output: Any) -> None:
         read_response(bad_output)
 
 
+def test_read_response_turns_json_recursion_error_into_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GYM: read_response turns JSON RecursionError into ValueError."""
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", _boom)
+    output = [{"type": "function_call", "name": "declare", "arguments": "{}"}]
+    with pytest.raises(ValueError, match="nested"):
+        read_response(output)
+
+
 def test_score_follows_rules_on_both_tasks_and_is_reproducible(tmp_path: Path) -> None:
     """GYM: stored rule-following session scores 1.0 on both tasks and repeats identically."""
     tasks = _tasks_by_id()

@@ -35,8 +35,10 @@ def _messages(
         error = None if not trace else trace[index][1]
         result = "not run" if not trace else ("ok" if not error else f"refused: {error}")
         tool_call = {
-            "id": call_id, "function": call.tool,
-            "arguments": dict(call.arguments), "type": "function",
+            "id": call_id,
+            "function": call.tool,
+            "arguments": dict(call.arguments),
+            "type": "function",
         }
         messages.append({"role": "assistant", "content": "", "tool_calls": [tool_call]})
         messages.append(
@@ -47,8 +49,15 @@ def _messages(
 
 
 def session_log(
-    task: Task, calls: Sequence[Call], final_text: str, score: Score, *,
-    started: datetime, finished: datetime, model: str, session_id: str,
+    task: Task,
+    calls: Sequence[Call],
+    final_text: str,
+    score: Score,
+    *,
+    started: datetime,
+    finished: datetime,
+    model: str,
+    session_id: str,
 ) -> dict[str, Any]:
     """Build an Inspect v2 log mapping describing what the scorer saw for one session."""
     start_utc, finish_utc = _utc_iso(started, "started"), _utc_iso(finished, "finished")
@@ -63,32 +72,57 @@ def session_log(
     answer = final_text if isinstance(final_text, str) else ""
     reasons = list(score.reasons)
     return {
-        "version": LOG_VERSION, "status": "success",
+        "version": LOG_VERSION,
+        "status": "success",
         "eval": {
-            "created": s_iso, "task": f"honua-fire-gym/{task.task_id}", "task_id": task.task_id,
-            "run_id": run_id, "eval_id": run_id, "dataset": {"name": TASK_SCHEMA, "samples": 1},
-            "model": model_name, "config": {},
+            "created": s_iso,
+            "task": f"honua-fire-gym/{task.task_id}",
+            "task_id": task.task_id,
+            "run_id": run_id,
+            "eval_id": run_id,
+            "dataset": {"name": TASK_SCHEMA, "samples": 1},
+            "model": model_name,
+            "config": {},
             "metadata": {"tool": "honua-nvidia-packs", "demo": task.demo},
         },
         "plan": {"name": "agent-session", "steps": []},
         "results": {
-            "total_samples": 1, "completed_samples": 1,
-            "scores": [{"name": SCORER, "scorer": SCORER,
-                        "metrics": {"mean": {"name": "mean", "value": score.reward}}}],
+            "total_samples": 1,
+            "completed_samples": 1,
+            "scores": [
+                {
+                    "name": SCORER,
+                    "scorer": SCORER,
+                    "metrics": {"mean": {"name": "mean", "value": score.reward}},
+                }
+            ],
         },
-        "stats": {"started_at": s_iso, "completed_at": f_iso}, "invalidated": False,
-        "samples": [{
-            "id": task.task_id, "epoch": 1, "input": task.prompt, "target": task.verdict,
-            "messages": _messages(task, calls, score.trace, answer),
-            "output": {"model": model_name, "choices": [
-                {"message": {"role": "assistant", "content": answer}, "stop_reason": "stop"}
-            ]},
-            "scores": {SCORER: {
-                "value": score.reward, "answer": score.verdict or "",
-                "explanation": ", ".join(reasons), "metadata": {"reasons": reasons},
-            }},
-            "metadata": {"trace": [[tool, error or None] for tool, error in score.trace]},
-        }],
+        "stats": {"started_at": s_iso, "completed_at": f_iso},
+        "invalidated": False,
+        "samples": [
+            {
+                "id": task.task_id,
+                "epoch": 1,
+                "input": task.prompt,
+                "target": task.verdict,
+                "messages": _messages(task, calls, score.trace, answer),
+                "output": {
+                    "model": model_name,
+                    "choices": [
+                        {"message": {"role": "assistant", "content": answer}, "stop_reason": "stop"}
+                    ],
+                },
+                "scores": {
+                    SCORER: {
+                        "value": score.reward,
+                        "answer": score.verdict or "",
+                        "explanation": ", ".join(reasons),
+                        "metadata": {"reasons": reasons},
+                    }
+                },
+                "metadata": {"trace": [[tool, error or None] for tool, error in score.trace]},
+            }
+        ],
     }
 
 

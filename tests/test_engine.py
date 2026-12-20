@@ -16,7 +16,14 @@ import xarray as xr
 
 from honua_nvidia import engine
 from honua_nvidia.contract import local_context
-from honua_nvidia.engine import AifsEngine, Earth2Engine, GfsEngine, archive_digest, load_engine
+from honua_nvidia.engine import (
+    AifsEngine,
+    Earth2Engine,
+    GfsEngine,
+    archive_digest,
+    checkpoint_sha256,
+    load_engine,
+)
 from honua_nvidia.fire_weather import REQUEST_SCHEMA, run
 
 
@@ -51,6 +58,7 @@ def test_importing_engine_does_not_load_torch_or_earth2studio() -> None:
     assert hasattr(engine, "GfsEngine")
     assert hasattr(engine, "load_engine")
     assert hasattr(engine, "archive_digest")
+    assert hasattr(engine, "checkpoint_sha256")
 
 
 def test_wrapped_source_digest_matches_contiguous_bytes_in_call_order() -> None:
@@ -158,8 +166,11 @@ def test_load_engine_refuses_existing_model_folder(tmp_path: Path, model: str) -
 
 
 @pytest.mark.parametrize("model", ["fourcastnet3", "aifs_single_1_1"])
-def test_load_engine_refuses_tar_path_traversal(tmp_path: Path, model: str) -> None:
+def test_load_engine_refuses_tar_path_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
     """PACK: load_engine refuses a tar archive with a member path escaping workdir/model."""
+    _install_stub_earth2_modules(monkeypatch, [True])
     weights = tmp_path / f"escape_{model}.tar"
     _make_tar(weights, [("../escape.txt", b"bad", None, None)])
     workdir = tmp_path / f"work_{model}"
@@ -170,8 +181,11 @@ def test_load_engine_refuses_tar_path_traversal(tmp_path: Path, model: str) -> N
     assert not (tmp_path / "escape.txt").exists()
 
 
-def test_load_engine_refuses_tar_symlink_outside_folder(tmp_path: Path) -> None:
+def test_load_engine_refuses_tar_symlink_outside_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """PACK: load_engine refuses a tar archive containing a symlink leaving workdir/model."""
+    _install_stub_earth2_modules(monkeypatch, [True])
     weights = tmp_path / "symlink.tar"
     _make_tar(weights, [("evil_link", b"", tarfile.SYMTYPE, "/etc/passwd")])
 
@@ -411,6 +425,8 @@ def test_gfs_engine_returns_dataset_digest_and_integrates_with_run(tmp_path: Pat
     assert req_lt.tolist() == [timedelta(hours=6), timedelta(hours=12)]
     assert list(req_vars) == out_vars
     assert fc.device == "cpu"
+    assert fc.data_from == init_at
+    assert fc.data_to == init_at
     assert fc.input_digest == hashlib.sha256(np.ascontiguousarray(values).tobytes()).hexdigest()
     assert set(fc.data.data_vars) == set(out_vars)
     assert set(fc.data.sizes) == {"time", "lead_time", "lat", "lon"}
@@ -920,6 +936,7 @@ def test_load_engine_selects_model_class_with_stub_modules(
     assert rec["fcn3"] == [str(work_fcn / "model")]
     assert rec["aifs"] == []
     assert rec["gfs"] == []
+    assert rec["arco"] == [((), {"cache": False, "verbose": False})]
     assert (work_fcn / "model" / "ckpt.bin").read_bytes() == b"model-bytes"
     assert fcn_eng._model is rec["fcn3_model"]
     assert fcn_eng._device == "cuda"
@@ -930,7 +947,10 @@ def test_load_engine_selects_model_class_with_stub_modules(
     assert isinstance(aifs_eng, AifsEngine)
     assert rec["aifs"] == [str(work_aifs / "model")]
     assert len(rec["fcn3"]) == 1
-    assert rec["arco"][-1] == ((), {"verbose": False})
+    assert rec["arco"] == [
+        ((), {"cache": False, "verbose": False}),
+        ((), {"cache": False, "verbose": False}),
+    ]
     assert aifs_eng._model is rec["aifs_model"]
     assert aifs_eng._device == "cuda"
     assert aifs_eng._static_digest == rec["expected_static"]
@@ -949,3 +969,131 @@ def test_load_engine_selects_model_class_with_stub_modules(
         work_nocuda.mkdir()
         with pytest.raises(RuntimeError, match="CUDA"):
             load_engine(gpu_model, weights, work_nocuda)
+        assert not (work_nocuda / "model").exists()
+
+
+def test_checkpoint_sha256_matches_member_and_refuses_mismatch_or_bad_input(tmp_path: Path) -> None:
+    """PACK: checkpoint_sha256 accepts matching archive member and refuses mismatch or bad tar."""
+    ckpt = b"checkpoint-weights-content"
+    expected = hashlib.sha256(ckpt).hexdigest()
+    tar_path = tmp_path / "model.tar"
+    _make_tar(
+        tar_path,
+        [("./", b"", tarfile.DIRTYPE, None), ("./sub/aifs.ckpt", ckpt, None, None)],
+    )
+    assert checkpoint_sha256(tar_path, expected) == expected
+
+    with pytest.raises(
+        ValueError, match="no file in the weights archive has the SHA-256 the model card gives"
+    ):
+        checkpoint_sha256(tar_path, "0" * 64)
+
+    for bad_hex in ("A" * 64, "short", 123):
+        with pytest.raises(ValueError, match="64 lower-case hex"):
+            checkpoint_sha256(tar_path, bad_hex)  # type: ignore[arg-type]
+
+    sym_tar = tmp_path / "sym.tar"
+    _make_tar(sym_tar, [("aifs.ckpt", ckpt, None, None), ("link", b"", tarfile.SYMTYPE, "x")])
+    with pytest.raises(ValueError):
+        checkpoint_sha256(sym_tar, expected)
+
+
+def test_earth2_and_aifs_engines_report_input_data_times(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PACK: Earth2Engine and AifsEngine return data_from and data_to for fetched inputs."""
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    t_arr = np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]")
+    lats, lons = np.array([37.0, 37.25]), np.array([237.5, 237.75])
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+    def _stub(name: str, **attrs: Any) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        return mod
+
+    class _Backend:
+        def __init__(self) -> None:
+            self.root = xr.Dataset(
+                {"t2m": (("time", "lead_time", "lat", "lon"), np.ones((1, 1, 2, 2)))},
+                coords={
+                    "time": t_arr,
+                    "lead_time": np.array([6], dtype="timedelta64[h]"),
+                    "lat": lats,
+                    "lon": lons,
+                },
+            )
+
+    def _deterministic(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    class _FakeCoords:
+        coords = {
+            "variable": xr.DataArray(["t2m"]),
+            "lead_time": xr.DataArray(np.array([-6, 0], dtype="timedelta64[h]")),
+        }
+
+    class _FakeAifsModel:
+        def to(self, _dev: Any) -> "_FakeAifsModel":
+            return self
+
+        def input_coords(self) -> _FakeCoords:
+            return _FakeCoords()
+
+        def create_iterator(self, _x: Any) -> Any:
+            out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+            for leads in ([-6, 0], [0, 6]):
+                vars_now = ["d2m", "t2m", "u10m", "v10m"] if leads[-1] == 0 else out_vars
+                yield xr.DataArray(
+                    np.ones((1, 2, len(vars_now), 2, 2)),
+                    dims=("time", "lead_time", "variable", "lat", "lon"),
+                    coords={
+                        "time": t_arr,
+                        "lead_time": np.array(leads, dtype="timedelta64[h]"),
+                        "variable": vars_now,
+                        "lat": lats,
+                        "lon": lons,
+                    },
+                )
+
+    class _FakeFcn3Model:
+        def set_rng(self, _seed: int) -> None:
+            return None
+
+    modules = {
+        "torch": _stub("torch", cuda=_FakeCuda(), device=lambda d: d),
+        "earth2studio": _stub("earth2studio"),
+        "earth2studio.io": _stub("earth2studio.io", XarrayBackend=_Backend),
+        "earth2studio.run": _stub("earth2studio.run", deterministic=_deterministic),
+        "earth2studio.run._fields": _stub("earth2studio.run._fields", map_field=lambda x, _c: x),
+        "earth2studio.data": _stub(
+            "earth2studio.data", fetch_data=lambda **_kw: np.zeros((1, 2), dtype=np.float32)
+        ),
+    }
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    fcn_fc = Earth2Engine(_FakeFcn3Model(), lambda *_a: None, "cuda").forecast(init_at, 1, 0)
+    assert fcn_fc.data_from == init_at
+    assert fcn_fc.data_to == init_at
+
+    aifs_fc = AifsEngine(_FakeAifsModel(), lambda *_a: None, "cuda", "a" * 64).forecast(
+        init_at, 1, 0
+    )
+    assert aifs_fc.data_from == init_at - timedelta(hours=6)
+    assert aifs_fc.data_to == init_at
+
+    class _EmptyLeadCoords:
+        coords = {
+            "variable": xr.DataArray(["t2m"]),
+            "lead_time": xr.DataArray(np.array([], dtype="timedelta64[h]")),
+        }
+
+    class _EmptyLeadModel(_FakeAifsModel):
+        def input_coords(self) -> Any:
+            return _EmptyLeadCoords()
+
+    with pytest.raises(ValueError, match="lead_time"):
+        AifsEngine(_EmptyLeadModel(), lambda *_a: None, "cuda", "a" * 64).forecast(init_at, 1, 0)

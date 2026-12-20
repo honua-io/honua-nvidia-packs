@@ -14,7 +14,14 @@ import xarray as xr
 
 from honua_nvidia.fire_weather import MODELS, STEP_HOURS, Engine, Forecast
 
-__all__ = ["Earth2Engine", "AifsEngine", "GfsEngine", "load_engine", "archive_digest"]
+__all__ = [
+    "Earth2Engine",
+    "AifsEngine",
+    "GfsEngine",
+    "load_engine",
+    "archive_digest",
+    "checkpoint_sha256",
+]
 _REQUIRED_DIMS = frozenset({"time", "lead_time", "lat", "lon"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
@@ -139,10 +146,12 @@ class Earth2Engine:
 
         dev = _require_cuda().device(self._device)
         start, wrapped, backend = _utc_naive(init_at), _DigestSource(self._source), XarrayBackend()
+        start_utc = start.replace(tzinfo=UTC)
         self._model.set_rng(seed)
         c = OrderedDict({"variable": np.array(_output_vars("fourcastnet3"))})
         deterministic([start], nsteps, self._model, wrapped, backend, output_coords=c, device=dev)
-        return Forecast(_normalize_dataset(backend.root), wrapped.digest, self._device)
+        ds = _normalize_dataset(backend.root)
+        return Forecast(ds, wrapped.digest, self._device, start_utc, start_utc)
 
 
 class AifsEngine:
@@ -161,9 +170,15 @@ class AifsEngine:
         ic, t_arr = model.input_coords(), np.array([start], dtype="datetime64[ns]")
         wrapped = _DigestSource(self._source, self._static_digest.encode("ascii"))
         v_arr, l_arr = ic.coords["variable"].values, ic.coords["lead_time"].values
+        leads_us = [np.timedelta64(lt, "us") for lt in np.atleast_1d(l_arr)]
+        if not leads_us or any(np.isnat(d) for d in leads_us):
+            raise ValueError("AIFS input_coords lead_time is empty or invalid.")
+        start_utc = start.replace(tzinfo=UTC)
+        data_from = start_utc + timedelta(microseconds=int(min(leads_us).astype("int64")))
+        data_to = start_utc + timedelta(microseconds=int(max(leads_us).astype("int64")))
         x = fetch_data(source=wrapped, time=t_arr, variable=v_arr, lead_time=l_arr, device=dev)
         ds = _collect_aifs_dataset(model.create_iterator(map_field(x, ic)), nsteps, t_arr)
-        return Forecast(ds, wrapped.digest, self._device)
+        return Forecast(ds, wrapped.digest, self._device, data_from, data_to)
 
 
 class GfsEngine:
@@ -177,7 +192,9 @@ class GfsEngine:
         if not isinstance(da, xr.DataArray):
             raise ValueError("GFS source must return an xarray.DataArray.")
         digest = hashlib.sha256(np.ascontiguousarray(da.to_numpy()).tobytes()).hexdigest()
-        return Forecast(_normalize_dataset(_dataarray_to_dataset(da, out_vars)), digest, "cpu")
+        start_utc = start.replace(tzinfo=UTC)
+        ds = _normalize_dataset(_dataarray_to_dataset(da, out_vars))
+        return Forecast(ds, digest, "cpu", start_utc, start_utc)
 
 
 def _aifs_static_digest(model: Any) -> str:
@@ -205,21 +222,22 @@ def load_engine(model: str, weights: Path | None, workdir: Path) -> Engine:
     folder = workdir / "model"
     if folder.exists() or folder.is_symlink():
         raise FileExistsError(f"model folder already exists: {folder}")
+    _require_cuda()
     with tarfile.open(weights, "r:*") as archive:
         folder.mkdir(exist_ok=False)
         archive.extractall(folder, filter="data")
-    _require_cuda()
     from earth2studio.data import ARCO
     from earth2studio.models.auto import Package
 
+    src = ARCO(cache=False, verbose=False)
     if model == "fourcastnet3":
         from earth2studio.models.px import FCN3
 
-        return Earth2Engine(FCN3.load_model(Package(str(folder))), ARCO(), "cuda")
+        return Earth2Engine(FCN3.load_model(Package(str(folder))), src, "cuda")
     from earth2studio.models.px import AIFS
 
     loaded = AIFS.load_model(Package(str(folder)))
-    return AifsEngine(loaded, ARCO(verbose=False), "cuda", _aifs_static_digest(loaded))
+    return AifsEngine(loaded, src, "cuda", _aifs_static_digest(loaded))
 
 
 def _add_member(archive: tarfile.TarFile, member: tarfile.TarInfo, out: dict[str, str]) -> None:
@@ -243,7 +261,7 @@ def _add_member(archive: tarfile.TarFile, member: tarfile.TarInfo, out: dict[str
     out[name] = h.hexdigest()
 
 
-def archive_digest(weights: Path) -> str:
+def _scan_archive(weights: Path) -> dict[str, str]:
     if not isinstance(weights, Path) or not weights.is_file():
         raise ValueError("weights must be a Path to an existing tar file.")
     digests: dict[str, str] = {}
@@ -255,5 +273,18 @@ def archive_digest(weights: Path) -> str:
         raise ValueError(f"not a valid tar archive: {exc}") from exc
     if not digests:
         raise ValueError("tar archive contains no regular files.")
+    return digests
+
+
+def archive_digest(weights: Path) -> str:
+    digests = _scan_archive(weights)
     text = "".join(f"{digests[n]}  {n}\n" for n in sorted(digests))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def checkpoint_sha256(archive: Path, expected: str) -> str:
+    if not isinstance(expected, str) or _HEX64_RE.fullmatch(expected) is None:
+        raise ValueError("expected must be 64 lower-case hex characters.")
+    if expected not in _scan_archive(archive).values():
+        raise ValueError("no file in the weights archive has the SHA-256 the model card gives")
+    return expected

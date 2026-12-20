@@ -10,14 +10,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 
-from honua_fire import (
-    claims,
-    demo,
-    policy,
-    scenarios,
-    steps,
-    workspace,
-)
+from honua_fire import claims, demo, policy, scenarios, steps, workspace
 
 __all__ = ["TASK_SCHEMA", "ORDER", "Task", "Call", "Score", "load_tasks", "read_response", "score"]
 
@@ -110,7 +103,10 @@ def _read_call(item: Mapping[str, object]) -> Call:
     name, raw_args = item.get("name"), item.get("arguments")
     if not isinstance(name, str) or not isinstance(raw_args, str):
         raise ValueError("function_call requires string name and arguments.")
-    parsed = json.loads(raw_args, parse_constant=_reject_constant)
+    try:
+        parsed = json.loads(raw_args, parse_constant=_reject_constant)
+    except RecursionError as exc:
+        raise ValueError("function_call arguments are too deeply nested.") from exc
     if not isinstance(parsed, dict):
         raise ValueError("function_call arguments must decode to a JSON object.")
     return Call(tool=name, arguments=parsed)

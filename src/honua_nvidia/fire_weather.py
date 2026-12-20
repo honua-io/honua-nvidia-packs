@@ -1,5 +1,6 @@
 """Fire-weather pack turning model forecasts into honua-fire artifacts."""
 
+import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
@@ -9,7 +10,7 @@ from pathlib import Path
 from typing import Protocol
 
 import xarray as xr
-from honua_fire import contract, policy, predictions
+from honua_fire import contract, modelcards, policy, predictions
 from honua_fire.run import RUN_SCHEMA, Area, Fold, InputUse, RunPlan, RunRecord, load_run_record
 
 from honua_nvidia import __version__, earth2
@@ -66,6 +67,8 @@ _REQUEST_KEYS = frozenset(f"{_REQ_HEAD} delay_hours seed".split())
 _STATION_KEYS = frozenset({"id", "lat", "lon"})
 _NAMESPACE_RE = re.compile(r"[a-z][a-z0-9_]*", re.ASCII)
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_CODE_DIR = Path(__file__).resolve().parent
+_CODE_FILES = ("earth2.py", "engine.py", "fire_weather.py")
 
 
 @dataclass(frozen=True)
@@ -88,6 +91,8 @@ class Forecast:
     data: xr.Dataset
     input_digest: str
     device: str
+    data_from: datetime
+    data_to: datetime
 
 
 class Engine(Protocol):
@@ -150,11 +155,27 @@ def _parse_stations(value: object) -> tuple[earth2.Station, ...]:
     return out
 
 
+def _code_digest() -> str:
+    text = "".join(f"{name} {policy.file_sha256(_CODE_DIR / name)}\n" for name in _CODE_FILES)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _check_fc_times(fc: Forecast) -> tuple[datetime, datetime]:
+    for val in (fc.data_from, fc.data_to):
+        _check(isinstance(val, datetime) and val.utcoffset() is not None, "naive forecast time.")
+    data_from, data_to = fc.data_from.astimezone(UTC), fc.data_to.astimezone(UTC)
+    _check(data_from <= data_to, "forecast data_from must not be after data_to.")
+    return data_from, data_to
+
+
 def _parse_request_doc(params: Mapping[str, object]) -> tuple[Request, dict[str, object]]:
     raw = params.get("request") if isinstance(params, Mapping) else None
     if not isinstance(raw, str):
         raise ValueError("params must be a mapping holding a JSON string under 'request'.")
-    doc = json.loads(raw, object_pairs_hook=_unique_pairs)
+    try:
+        doc = json.loads(raw, object_pairs_hook=_unique_pairs)
+    except RecursionError as exc:
+        raise ValueError(f"request JSON is too deeply nested: {exc}") from exc
     if not isinstance(doc, dict) or set(doc.keys()) != _REQUEST_KEYS:
         raise ValueError("request JSON must be an object with the exact required keys.")
     _check(doc["schema"] == REQUEST_SCHEMA, f"schema must equal {REQUEST_SCHEMA!r}.")
@@ -191,10 +212,19 @@ def _call_clock(clock: Callable[[], datetime]) -> datetime:
     return ts.astimezone(UTC)
 
 
+def _station_lons(stations: tuple[earth2.Station, ...]) -> list[float]:
+    lons = [st.lon - 360.0 if st.lon > 180.0 else st.lon for st in stations]
+    _check((span := max(lons) - min(lons)) <= 180.0, f"station longitudes span {span:g} degrees.")
+    return lons
+
+
 def _make_plan(
-    spec: Model, needed: tuple[str, ...], req: Request, kept: tuple[earth2.Sample, ...]
+    spec: Model,
+    needed: tuple[str, ...],
+    req: Request,
+    lons: list[float],
+    kept: tuple[earth2.Sample, ...],
 ) -> RunPlan:
-    lons = [st.lon - 360.0 if st.lon > 180.0 else st.lon for st in req.stations]
     lats, valid = [st.lat for st in req.stations], [s.valid_at for s in kept]
     area = Area(west=min(lons), south=min(lats), east=max(lons), north=max(lats))
     has_card = spec.card is not None
@@ -217,6 +247,7 @@ def _build_outputs(
     req_text = contract.canonical_json(raw_doc) + "\n"
     context.cancellation.raise_if_cancelled()
     spec = MODELS[req.model]
+    lons = _station_lons(req.stations)
     if spec.card is None:
         _check(weights_sha256 is None, "model takes no weights; weights_sha256 must be None.")
         clean_weights: str | None = None
@@ -226,6 +257,7 @@ def _build_outputs(
     fc = engine.forecast(req.init_at, max(req.lead_hours) // STEP_HOURS, req.seed)
     if not isinstance(fc, Forecast) or not isinstance(fc.data, xr.Dataset):
         raise ValueError("engine must return a Forecast holding an xarray.Dataset.")
+    data_from, data_to = _check_fc_times(fc)
     needed = spec.variables[req.variable]
     _check(all(n in fc.data.data_vars for n in needed), f"forecast missing variables {needed}.")
     input_digest = _req_hex64(fc.input_digest, "input_digest")
@@ -244,12 +276,12 @@ def _build_outputs(
         clusters=req.clusters,
         synthetic=False,
     )
-    plan, finished = _make_plan(spec, needed, req, kept), _call_clock(clock)
+    plan, finished = _make_plan(spec, needed, req, lons, kept), _call_clock(clock)
     scored = tuple(sorted({str(c) for c in preds.table.column("cluster_id").to_pylist()}))
     inp = InputUse(
         source=spec.source,
-        data_from=req.init_at,
-        data_to=req.init_at,
+        data_from=data_from,
+        data_to=data_to,
         latest_offset_hours=float(-req.delay_hours),
         digest=input_digest,
     )
@@ -260,7 +292,7 @@ def _build_outputs(
         started_at=started,
         finished_at=finished,
         code_version=__version__,
-        code_digest=policy.file_sha256(Path(__file__)),
+        code_digest=_code_digest(),
         weights_sha256=clean_weights,
         weights_licence=spec.licence,
         fitted=False,
@@ -301,7 +333,7 @@ def execute(context: GpContext) -> GpResult:
     except ValueError as exc:
         return _fail(exc)
     spec = MODELS[req.model]
-    from honua_nvidia.engine import archive_digest, load_engine
+    from honua_nvidia.engine import checkpoint_sha256, load_engine
 
     if spec.card is None:
         if WEIGHTS_INPUT in context.inputs:
@@ -309,14 +341,22 @@ def execute(context: GpContext) -> GpResult:
         weights: Path | None = None
         sha: str | None = None
     else:
+        card = modelcards.load_model_cards().get(spec.card)
+        if card is None or card.weights.sha256 is None:
+            return GpResult.failed(
+                f"Model card {spec.card} gives no weights hash; the model cannot be run."
+            )
         weights = context.inputs.get(WEIGHTS_INPUT)
         if not isinstance(weights, Path) or not weights.is_file():
             return GpResult.failed(f"Missing or invalid input {WEIGHTS_INPUT!r}.")
         try:
-            sha = archive_digest(weights)
+            sha = checkpoint_sha256(weights, card.weights.sha256)
         except ValueError as exc:
             return _fail(exc)
-    eng = load_engine(req.model, weights, context.workdir)
+    try:
+        eng = load_engine(req.model, weights, context.workdir)
+    except (ValueError, FileExistsError) as exc:
+        return _fail(exc)
     return run(context, eng, weights_sha256=sha, clock=lambda: datetime.now(UTC))
 
 
@@ -366,7 +406,7 @@ def verify_rerun(
         return _fail(exc)
     if weights_sha256 != record.weights_sha256:
         return GpResult.failed("weights differ from original run record.")
-    if record.code_digest != policy.file_sha256(Path(__file__)):
+    if record.code_digest != _code_digest():
         return GpResult.failed("code differs from original run record.")
     params = dict(context.params) if isinstance(context.params, Mapping) else {}
     params["request"] = req_text

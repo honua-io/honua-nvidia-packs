@@ -759,10 +759,23 @@ def test_confidence_and_other_keyword_args_have_no_defaults(tmp_path: Path) -> N
 
 @pytest.mark.parametrize(
     "bad_uri",
-    ["", " ", "s3://bucket/has space.zip", "s3://b/\ttab", "s3://b/\nline", "\u00a0uri", None, 42],
+    [
+        "",
+        " ",
+        "s3://bucket/has space.zip",
+        "s3://b/\ttab",
+        "s3://b/\nline",
+        "\u00a0uri",
+        "s3://b/\x00nul",
+        "s3://b/\x07bell",
+        "s3://b/\x1besc",
+        "s3://b/\u200bzwsp",
+        None,
+        42,
+    ],
 )
 def test_refuses_invalid_evidence_uri(tmp_path: Path, bad_uri: Any) -> None:
-    """GKB: claim_artifact refuses empty, whitespace-containing, or non-str evidence_uri values."""
+    """GKB: claim_artifact refuses empty, whitespace, non-printable, or non-str evidence_uri."""
     bundle_path, _, _ = _make_demo_bundle(tmp_path / "clean", "clean")
     with pytest.raises(ValueError):
         claim_artifact(

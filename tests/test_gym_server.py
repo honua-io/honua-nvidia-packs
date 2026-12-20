@@ -113,6 +113,32 @@ def test_verify_returns_bad_response_when_call_arguments_not_json_object(
     assert resp.mask_sample is False
 
 
+def test_verify_returns_bad_response_on_deeply_nested_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GYM: verify scores 0.0 with honua_fire:bad_response on JSON RecursionError."""
+    import json
+
+    cases = load_verifier_fixture(VERIFIER_FIXTURE.cases_path)
+    base = next(c for c in cases if c.name == "follows-the-six-steps").request
+    payload = copy.deepcopy(base)
+    payload["response"]["output"][0]["arguments"] = '{"deep": true}'
+    req = FireVerifyRequest.model_validate(payload)
+    real_loads = json.loads
+
+    def _boom(raw: str, *args: object, **kwargs: object) -> object:
+        if raw == '{"deep": true}':
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(raw, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(json, "loads", _boom)
+    resp = asyncio.run(FireVerifier().verify(req))
+    assert isinstance(resp, BaseVerifyResponse)
+    assert resp.reward == 0.0
+    assert resp.failure_kind == "honua_fire:bad_response"
+    assert isinstance(resp.failure_reason, str) and resp.failure_reason.strip()
+
+
 def test_verify_uses_scored_at_clock_and_cleans_temporary_workdir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

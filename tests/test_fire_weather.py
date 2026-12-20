@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 import xarray as xr
+from honua_fire.asof import check_asof
 from honua_fire.claims import CheckStatus
 from honua_fire.contract import (
     SCHEMA_VERSION,
@@ -32,7 +33,7 @@ from honua_fire.contract import (
     canonical_json,
     cluster_digest,
 )
-from honua_fire.fit import check_fit
+from honua_fire.fit import check_fit, check_fit_record
 from honua_fire.modelcards import load_model_cards
 from honua_fire.policy import default_policy, file_sha256
 from honua_fire.predictions import make_predictions, read_predictions, write_predictions
@@ -47,6 +48,8 @@ from honua_fire.run import load_run_plan, load_run_record
 from honua_fire.sources import load_source_cards
 
 import honua_nvidia
+from honua_nvidia import engine as engine_mod
+from honua_nvidia import fire_weather as fw_mod
 from honua_nvidia.contract import (
     CancellationToken,
     GpContext,
@@ -160,6 +163,8 @@ class _FakeEngine:
         override_init: datetime | None = None,
         error: Exception | None = None,
         t2m_offset: dict[tuple[int, int, int], float] | None = None,
+        data_from: datetime | None = None,
+        data_to: datetime | None = None,
     ) -> None:
         self.calls: list[tuple[datetime, int, int]] = []
         self._leads = leads
@@ -173,6 +178,8 @@ class _FakeEngine:
         self._override_init = override_init
         self._error = error
         self._t2m_offset = t2m_offset or {}
+        self._data_from = data_from
+        self._data_to = data_to
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
         self.calls.append((init_at, nsteps, seed))
@@ -192,7 +199,15 @@ class _FakeEngine:
         )
         for (lead_idx, lat_idx, lon_idx), delta in self._t2m_offset.items():
             ds["t2m"].values[0, lead_idx, lat_idx, lon_idx] += delta
-        return Forecast(data=ds, input_digest=self._input_digest, device=self._device)
+        d_from = init_at if self._data_from is None else self._data_from
+        d_to = init_at if self._data_to is None else self._data_to
+        return Forecast(
+            data=ds,
+            input_digest=self._input_digest,
+            device=self._device,
+            data_from=d_from,
+            data_to=d_to,
+        )
 
 
 def _sample_contract(cluster_ids: tuple[str, ...]) -> Contract:
@@ -365,8 +380,12 @@ def test_run_t2m_writes_valid_honua_fire_artifacts_and_passes_fit(tmp_path: Path
 
     assert record.plan == plan
     assert record.code_version == honua_nvidia.__version__
-    fw_path = Path(honua_nvidia.__file__).parent / "fire_weather.py"
-    assert record.code_digest == file_sha256(fw_path)
+    pkg_dir = Path(honua_nvidia.__file__).parent
+    expected_code_text = "".join(
+        f"{name} {file_sha256(pkg_dir / name)}\n"
+        for name in ("earth2.py", "engine.py", "fire_weather.py")
+    )
+    assert record.code_digest == hashlib.sha256(expected_code_text.encode("utf-8")).hexdigest()
     assert record.weights_sha256 == VALID_WEIGHTS_SHA
     assert record.weights_licence == "apache-2.0"
     assert record.fitted is False
@@ -538,13 +557,25 @@ def test_run_refuses_non_string_run_id_or_arm(tmp_path: Path, overrides: dict[st
 
 
 def test_execute_fails_cleanly_without_weights_input(tmp_path: Path) -> None:
-    """PACK: execute returns GpResult.failed cleanly when model_weights input is absent."""
-    ctx = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
-    result = execute(ctx)
-    assert not result.ok
-    assert result.status == GpStatus.FAILED
-    assert result.message and "model_weights" in result.message
-    assert list(tmp_path.iterdir()) == []
+    """PACK: execute fails cleanly when model_weights is absent or card has no weights hash."""
+    aifs_dir, fcn_dir = tmp_path / "aifs", tmp_path / "fcn"
+    aifs_dir.mkdir()
+    fcn_dir.mkdir()
+    ctx_aifs = local_context(_params(model="aifs_single_1_1"), {}, aifs_dir, max_total_bytes=10**7)
+    res_aifs = execute(ctx_aifs)
+    assert not res_aifs.ok
+    assert res_aifs.status == GpStatus.FAILED
+    assert res_aifs.message and WEIGHTS_INPUT in res_aifs.message
+    assert list(aifs_dir.iterdir()) == []
+
+    ctx_fcn = local_context(_params(model="fourcastnet3"), {}, fcn_dir, max_total_bytes=10**7)
+    res_fcn = execute(ctx_fcn)
+    assert not res_fcn.ok
+    assert res_fcn.status == GpStatus.FAILED
+    assert (
+        res_fcn.message == "Model card fourcastnet3 gives no weights hash; the model cannot be run."
+    )
+    assert list(fcn_dir.iterdir()) == []
 
 
 def test_execute_fails_cleanly_on_non_tar_weights_file(tmp_path: Path) -> None:
@@ -553,7 +584,12 @@ def test_execute_fails_cleanly_on_non_tar_weights_file(tmp_path: Path) -> None:
     weights.write_bytes(b"not a tar archive")
     workdir = tmp_path / "work"
     workdir.mkdir()
-    ctx = local_context(_params(), {WEIGHTS_INPUT: weights}, workdir, max_total_bytes=10_000_000)
+    ctx = local_context(
+        _params(model="aifs_single_1_1"),
+        {WEIGHTS_INPUT: weights},
+        workdir,
+        max_total_bytes=10_000_000,
+    )
 
     result = execute(ctx)
 
@@ -567,7 +603,7 @@ def test_execute_fails_cleanly_on_non_tar_weights_file(tmp_path: Path) -> None:
 
 
 def test_execute_fails_cleanly_on_symlink_weights_archive(tmp_path: Path) -> None:
-    """PACK: execute fails cleanly via archive_digest when weights tar holds a symlink."""
+    """PACK: execute fails cleanly via checkpoint_sha256 when weights tar holds a symlink."""
     weights = tmp_path / "sym.tar"
     with tarfile.open(weights, "w") as archive:
         info = tarfile.TarInfo(name="weights.bin")
@@ -579,7 +615,12 @@ def test_execute_fails_cleanly_on_symlink_weights_archive(tmp_path: Path) -> Non
         archive.addfile(link)
     workdir = tmp_path / "work"
     workdir.mkdir()
-    ctx = local_context(_params(), {WEIGHTS_INPUT: weights}, workdir, max_total_bytes=10_000_000)
+    ctx = local_context(
+        _params(model="aifs_single_1_1"),
+        {WEIGHTS_INPUT: weights},
+        workdir,
+        max_total_bytes=10_000_000,
+    )
 
     result = execute(ctx)
 
@@ -612,7 +653,10 @@ def test_run_refuses_non_forecast_engine_result(tmp_path: Path) -> None:
     assert ctx_a.output.artifacts == ()
 
     bad_data: Any = "not-a-dataset"
-    bad_fc = Forecast(data=bad_data, input_digest=VALID_INPUT_DIGEST, device="cuda")
+    now = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    bad_fc = Forecast(
+        data=bad_data, input_digest=VALID_INPUT_DIGEST, device="cuda", data_from=now, data_to=now
+    )
     ctx_b = local_context(_params(), {}, tmp_path, max_total_bytes=10_000_000)
     res_b = run(
         ctx_b, _DuckEngine(bad_fc), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
@@ -1107,7 +1151,7 @@ def test_execute_refuses_bad_request_and_gfs_weights_without_heavy_imports(tmp_p
 
 @pytest.mark.parametrize("model", ["fourcastnet3", "aifs_single_1_1"])
 def test_execute_refuses_weights_path_that_is_not_a_file(tmp_path: Path, model: str) -> None:
-    """PACK: execute returns GpResult.failed when model_weights is a directory or missing path."""
+    """PACK: execute returns GpResult.failed when model_weights is invalid or card lacks hash."""
     workdir = tmp_path / f"work_{model}"
     workdir.mkdir()
     not_a_file_dir = tmp_path / f"dir_{model}"
@@ -1130,7 +1174,12 @@ def test_execute_refuses_weights_path_that_is_not_a_file(tmp_path: Path, model: 
         res = execute(ctx)
         assert not res.ok
         assert res.status == GpStatus.FAILED
-        assert res.message and WEIGHTS_INPUT in res.message
+        if model == "aifs_single_1_1":
+            assert res.message and WEIGHTS_INPUT in res.message
+        else:
+            assert res.message == (
+                "Model card fourcastnet3 gives no weights hash; the model cannot be run."
+            )
         assert list(workdir.iterdir()) == []
     assert "torch" not in sys.modules
     assert "earth2studio" not in sys.modules
@@ -1174,3 +1223,206 @@ def test_verify_rerun_gfs_none_weights_and_mismatch_refusals(tmp_path: Path) -> 
     assert not res_card.ok
     assert res_card.message is not None and "weights differ" in res_card.message
     assert eng_card.calls == []
+
+
+def test_aifs_record_passes_check_fit_record_and_asof_and_wrong_hash_fails(tmp_path: Path) -> None:
+    """PACK: AIFS run record passes check_fit_record and check_asof; wrong hash fails fit.model."""
+    card = load_model_cards()["aifs_single_1_1"]
+    assert card.weights.sha256 is not None
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    ok_dir, bad_dir = tmp_path / "ok", tmp_path / "bad"
+    ok_dir.mkdir()
+    bad_dir.mkdir()
+    params = _params(
+        model="aifs_single_1_1",
+        arm="aifs_single_1_1",
+        variable="t2m",
+        delay_hours=120,
+        lead_hours=[120, 126],
+        clusters={"2026-07-06": "day:2026-07-06"},
+    )
+    eng = _FakeEngine(data_from=init_at - timedelta(hours=6), data_to=init_at)
+
+    res_ok = run(
+        local_context(params, {}, ok_dir, max_total_bytes=10_000_000),
+        eng,
+        weights_sha256=card.weights.sha256,
+        clock=lambda: FIXED_NOW,
+    )
+    assert res_ok.ok
+    preds_ok = read_predictions(ok_dir / "predictions.parquet")
+    rec_ok = load_run_record(ok_dir / "record.json")
+    assert rec_ok.inputs[0].data_from == init_at - timedelta(hours=6)
+    assert rec_ok.inputs[0].data_to == init_at
+
+    c_ok = _sample_contract(rec_ok.folds[0].scored)
+    cards, sources = load_model_cards(), load_source_cards()
+    licences = default_policy().licences_allowed
+    m_ok, l_ok = check_fit_record(c_ok, rec_ok, preds_ok, cards, sources, licences)
+    assert m_ok.status == CheckStatus.PASS
+    assert l_ok.status == CheckStatus.PASS
+    assert check_asof(c_ok, preds_ok, rec_ok, sources).status == CheckStatus.PASS
+
+    res_bad = run(
+        local_context(params, {}, bad_dir, max_total_bytes=10_000_000),
+        eng,
+        weights_sha256="0" * 64,
+        clock=lambda: FIXED_NOW,
+    )
+    assert res_bad.ok
+    preds_bad = read_predictions(bad_dir / "predictions.parquet")
+    rec_bad = load_run_record(bad_dir / "record.json")
+    m_bad, _ = check_fit_record(c_ok, rec_bad, preds_bad, cards, sources, licences)
+    assert m_bad.status == CheckStatus.FAIL
+
+
+def test_execute_refuses_unmatched_checkpoint_and_file_exists_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: execute fails cleanly on wrong checkpoint, missing card hash, and FileExistsError."""
+    tar_path = tmp_path / "wrong.tar"
+    with tarfile.open(tar_path, "w") as archive:
+        info = tarfile.TarInfo(name="wrong.ckpt")
+        info.size = 5
+        archive.addfile(info, io.BytesIO(b"wrong"))
+
+    work_a = tmp_path / "aifs_wrong"
+    work_a.mkdir()
+    res_a = execute(
+        local_context(
+            _params(model="aifs_single_1_1"),
+            {WEIGHTS_INPUT: tar_path},
+            work_a,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_a.ok
+    assert res_a.message == "no file in the weights archive has the SHA-256 the model card gives"
+    assert not (work_a / "model").exists()
+
+    work_b = tmp_path / "fcn_nohash"
+    work_b.mkdir()
+    res_b = execute(
+        local_context(
+            _params(model="fourcastnet3"),
+            {WEIGHTS_INPUT: tar_path},
+            work_b,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_b.ok
+    assert (
+        res_b.message == "Model card fourcastnet3 gives no weights hash; the model cannot be run."
+    )
+    assert not (work_b / "model").exists()
+
+    fake_hash = hashlib.sha256(b"wrong").hexdigest()
+    monkeypatch.setattr(engine_mod, "checkpoint_sha256", lambda _p, _e: fake_hash)
+
+    def _exists(_model: str, _weights: Path | None, _workdir: Path) -> Any:
+        raise FileExistsError("model folder already exists")
+
+    monkeypatch.setattr(engine_mod, "load_engine", _exists)
+    work_c = tmp_path / "exists"
+    work_c.mkdir()
+    res_c = execute(
+        local_context(
+            _params(model="aifs_single_1_1"),
+            {WEIGHTS_INPUT: tar_path},
+            work_c,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_c.ok
+    assert res_c.message == "model folder already exists"
+
+
+def test_run_refuses_bad_forecast_data_times(tmp_path: Path) -> None:
+    """PACK: run refuses Forecast data_from or data_to lacking timezone or out of order."""
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    naive = datetime(2026, 7, 1, 0, 0)
+    bad_cases = [
+        (naive, init_at),
+        (init_at, naive),
+        (init_at + timedelta(hours=6), init_at),
+    ]
+    for idx, (d_from, d_to) in enumerate(bad_cases):
+        wd = tmp_path / f"bad_{idx}"
+        wd.mkdir()
+        ctx = local_context(_params(), {}, wd, max_total_bytes=10_000_000)
+        res = run(
+            ctx,
+            _FakeEngine(data_from=d_from, data_to=d_to),
+            weights_sha256=VALID_WEIGHTS_SHA,
+            clock=lambda: FIXED_NOW,
+        )
+        assert not res.ok
+        assert list(wd.iterdir()) == []
+
+
+def test_code_digest_covers_three_files_and_changes_on_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: _code_digest matches hand-computed SHA-256 and changes when any of 3 files changes."""
+    names = ("earth2.py", "engine.py", "fire_weather.py")
+    for name in names:
+        (tmp_path / name).write_text(f"# {name}\n", encoding="utf-8")
+    monkeypatch.setattr(fw_mod, "_CODE_DIR", tmp_path)
+
+    def _expected() -> str:
+        text = "".join(f"{n} {file_sha256(tmp_path / n)}\n" for n in names)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    base = fw_mod._code_digest()
+    assert base == _expected()
+    for name in names:
+        orig = (tmp_path / name).read_text(encoding="utf-8")
+        (tmp_path / name).write_text(orig + "# changed\n", encoding="utf-8")
+        changed = fw_mod._code_digest()
+        assert changed != base
+        assert changed == _expected()
+        (tmp_path / name).write_text(orig, encoding="utf-8")
+
+
+def test_parse_request_turns_recursion_error_into_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PACK: parse_request treats JSON RecursionError as ValueError."""
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", _boom)
+    with pytest.raises(ValueError, match="nested"):
+        parse_request(_params())
+
+
+def test_run_refuses_longitude_span_over_180_degrees(tmp_path: Path) -> None:
+    """PACK: run refuses stations spanning over 180 degrees longitude and names the span."""
+    bad_stations = [
+        {"id": "west", "lat": 37.25, "lon": -179.0},
+        {"id": "east", "lat": 37.25, "lon": 179.0},
+    ]
+    ctx = local_context(_params(stations=bad_stations), {}, tmp_path, max_total_bytes=10_000_000)
+    res = run(ctx, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW)
+    assert not res.ok
+    assert res.message is not None and "358" in res.message
+    assert list(tmp_path.iterdir()) == []
+
+    edge_dir = tmp_path / "edge"
+    edge_dir.mkdir()
+    edge_stations = [
+        {"id": "west", "lat": 37.25, "lon": 0.0},
+        {"id": "east", "lat": 37.25, "lon": 180.0},
+    ]
+    # Use _FakeEngine with grid covering lon 0 and 180: test via direct error message check.
+    # Grid in _FakeEngine only covers 237.5..238.25, so station check fails inside earth2.sample
+    # rather than the longitude span check!
+    ctx_edge = local_context(
+        _params(stations=edge_stations), {}, edge_dir, max_total_bytes=10_000_000
+    )
+    res_edge = run(
+        ctx_edge, _FakeEngine(), weights_sha256=VALID_WEIGHTS_SHA, clock=lambda: FIXED_NOW
+    )
+    assert not res_edge.ok
+    assert res_edge.message is not None and "span" not in res_edge.message

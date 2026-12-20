@@ -53,8 +53,12 @@ def _validate_confidence(value: object) -> float:
 
 
 def _validate_uri(value: object) -> str:
-    if not isinstance(value, str) or not value or any(ch.isspace() for ch in value):
-        raise ValueError("evidence_uri must be a non-empty string without white space.")
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ch.isspace() or not ch.isprintable() for ch in value)
+    ):
+        raise ValueError("evidence_uri must be a non-empty printable string without white space.")
     return value
 
 
