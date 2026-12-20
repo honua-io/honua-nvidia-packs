@@ -24,6 +24,7 @@ __all__ = [
 ]
 _REQUIRED_DIMS = frozenset({"time", "lead_time", "lat", "lon"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_LOADABLE = tuple(".ckpt .pt .pth .pkl .pickle .bin .joblib .dill .zip .tar".split())
 
 
 def _output_vars(model: str) -> tuple[str, ...]:
@@ -34,8 +35,7 @@ def _utc_naive(init_at: datetime, nsteps: int | None = None) -> datetime:
     bad_n = isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps < 1
     if nsteps is not None and bad_n:
         raise ValueError("nsteps must be a positive int.")
-    bad_tz = isinstance(init_at, datetime) and init_at.tzinfo is not None
-    if not isinstance(init_at, datetime) or (bad_tz and init_at.utcoffset() != timedelta(0)):
+    if not isinstance(init_at, datetime) or init_at.utcoffset() not in (None, timedelta(0)):
         raise ValueError("init_at must be a datetime with UTC offset zero.")
     return init_at.astimezone(UTC).replace(tzinfo=None) if init_at.tzinfo else init_at
 
@@ -80,10 +80,9 @@ def _normalize_dataset(data: object) -> xr.Dataset:
     if not isinstance(data, xr.Dataset):
         raise ValueError("backend did not produce an xarray.Dataset.")
     for dim, size in list(data.sizes.items()):
-        if dim not in _REQUIRED_DIMS:
-            if size != 1:
-                raise ValueError(f"unexpected dimension {dim!r} of size {size}.")
-            data = data.isel({dim: 0}, drop=True)
+        if dim not in _REQUIRED_DIMS and size != 1:
+            raise ValueError(f"unexpected dimension {dim!r} of size {size}.")
+        data = data.isel({dim: 0}, drop=True) if dim not in _REQUIRED_DIMS else data
     if missing := sorted(_REQUIRED_DIMS - set(data.sizes)):
         raise ValueError(f"forecast dataset is missing dimensions: {missing}.")
     return data
@@ -101,8 +100,7 @@ def _dataarray_to_dataset(da: object, out_vars: tuple[str, ...]) -> xr.Dataset:
 def _collect_aifs_dataset(iterator: Any, nsteps: int, t_arr: np.ndarray[Any, Any]) -> xr.Dataset:
     out_vars = _output_vars("aifs_single_1_1")
     zero, max_lead = np.timedelta64(0, "h"), np.timedelta64(nsteps * STEP_HOURS, "h")
-    leads: list[np.timedelta64] = []
-    slices: list[xr.DataArray] = []
+    leads, slices = list[np.timedelta64](), list[xr.DataArray]()
     for y in iterator:
         raw = y.coords["lead_time"].values if "lead_time" in y.coords else np.array([])
         if raw.size == 0 or np.isnat(lead := np.timedelta64(np.atleast_1d(raw)[-1])):
@@ -145,13 +143,12 @@ class Earth2Engine:
         from earth2studio.run import deterministic
 
         dev = _require_cuda().device(self._device)
-        start, wrapped, backend = _utc_naive(init_at), _DigestSource(self._source), XarrayBackend()
-        start_utc = start.replace(tzinfo=UTC)
+        start, w, b = _utc_naive(init_at), _DigestSource(self._source), XarrayBackend()
+        u = start.replace(tzinfo=UTC)
         self._model.set_rng(seed)
         c = OrderedDict({"variable": np.array(_output_vars("fourcastnet3"))})
-        deterministic([start], nsteps, self._model, wrapped, backend, output_coords=c, device=dev)
-        ds = _normalize_dataset(backend.root)
-        return Forecast(ds, wrapped.digest, self._device, start_utc, start_utc)
+        deterministic([start], nsteps, self._model, w, b, output_coords=c, device=dev)
+        return Forecast(_normalize_dataset(b.root), w.digest, self._device, u, u)
 
 
 class AifsEngine:
@@ -170,15 +167,13 @@ class AifsEngine:
         ic, t_arr = model.input_coords(), np.array([start], dtype="datetime64[ns]")
         wrapped = _DigestSource(self._source, self._static_digest.encode("ascii"))
         v_arr, l_arr = ic.coords["variable"].values, ic.coords["lead_time"].values
-        leads_us = [np.timedelta64(lt, "us") for lt in np.atleast_1d(l_arr)]
-        if not leads_us or any(np.isnat(d) for d in leads_us):
+        u, l_us = start.replace(tzinfo=UTC), [np.timedelta64(x, "us") for x in np.atleast_1d(l_arr)]
+        if not l_us or any(np.isnat(d) for d in l_us):
             raise ValueError("AIFS input_coords lead_time is empty or invalid.")
-        start_utc = start.replace(tzinfo=UTC)
-        data_from = start_utc + timedelta(microseconds=int(min(leads_us).astype("int64")))
-        data_to = start_utc + timedelta(microseconds=int(max(leads_us).astype("int64")))
+        t0, t1 = (u + timedelta(microseconds=int(f(l_us).astype("int64"))) for f in (min, max))
         x = fetch_data(source=wrapped, time=t_arr, variable=v_arr, lead_time=l_arr, device=dev)
         ds = _collect_aifs_dataset(model.create_iterator(map_field(x, ic)), nsteps, t_arr)
-        return Forecast(ds, wrapped.digest, self._device, data_from, data_to)
+        return Forecast(ds, wrapped.digest, self._device, t0, t1)
 
 
 class GfsEngine:
@@ -192,9 +187,8 @@ class GfsEngine:
         if not isinstance(da, xr.DataArray):
             raise ValueError("GFS source must return an xarray.DataArray.")
         digest = hashlib.sha256(np.ascontiguousarray(da.to_numpy()).tobytes()).hexdigest()
-        start_utc = start.replace(tzinfo=UTC)
-        ds = _normalize_dataset(_dataarray_to_dataset(da, out_vars))
-        return Forecast(ds, digest, "cpu", start_utc, start_utc)
+        ds, u = _normalize_dataset(_dataarray_to_dataset(da, out_vars)), start.replace(tzinfo=UTC)
+        return Forecast(ds, digest, "cpu", u, u)
 
 
 def _aifs_static_digest(model: Any) -> str:
@@ -277,14 +271,20 @@ def _scan_archive(weights: Path) -> dict[str, str]:
 
 
 def archive_digest(weights: Path) -> str:
-    digests = _scan_archive(weights)
-    text = "".join(f"{digests[n]}  {n}\n" for n in sorted(digests))
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    d = _scan_archive(weights)
+    return hashlib.sha256("".join(f"{d[n]}  {n}\n" for n in sorted(d)).encode()).hexdigest()
 
 
-def checkpoint_sha256(archive: Path, expected: str) -> str:
+def checkpoint_sha256(archive: Path, name: str, expected: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise ValueError("checkpoint name must be a non-empty string.")
     if not isinstance(expected, str) or _HEX64_RE.fullmatch(expected) is None:
         raise ValueError("expected must be 64 lower-case hex characters.")
-    if expected not in _scan_archive(archive).values():
-        raise ValueError("no file in the weights archive has the SHA-256 the model card gives")
+    digests = _scan_archive(archive)
+    if digests.get(name) != expected:
+        msg = f"the weights archive's {name} does not have the SHA-256 the model card gives"
+        raise ValueError(msg)
+    for member in sorted(digests):
+        if member != name and member.lower().endswith(_LOADABLE):
+            raise ValueError(f"the weights archive holds another loadable file: {member}")
     return expected

@@ -973,7 +973,7 @@ def test_load_engine_selects_model_class_with_stub_modules(
 
 
 def test_checkpoint_sha256_matches_member_and_refuses_mismatch_or_bad_input(tmp_path: Path) -> None:
-    """PACK: checkpoint_sha256 accepts matching archive member and refuses mismatch or bad tar."""
+    """PACK: checkpoint_sha256 accepts matching named member and refuses mismatch or bad tar."""
     ckpt = b"checkpoint-weights-content"
     expected = hashlib.sha256(ckpt).hexdigest()
     tar_path = tmp_path / "model.tar"
@@ -981,21 +981,86 @@ def test_checkpoint_sha256_matches_member_and_refuses_mismatch_or_bad_input(tmp_
         tar_path,
         [("./", b"", tarfile.DIRTYPE, None), ("./sub/aifs.ckpt", ckpt, None, None)],
     )
-    assert checkpoint_sha256(tar_path, expected) == expected
+    assert checkpoint_sha256(tar_path, "sub/aifs.ckpt", expected) == expected
 
     with pytest.raises(
-        ValueError, match="no file in the weights archive has the SHA-256 the model card gives"
+        ValueError,
+        match="the weights archive's sub/aifs.ckpt does not have the SHA-256 the model card gives",
     ):
-        checkpoint_sha256(tar_path, "0" * 64)
+        checkpoint_sha256(tar_path, "sub/aifs.ckpt", "0" * 64)
+
+    with pytest.raises(
+        ValueError,
+        match="the weights archive's missing.ckpt does not have the SHA-256 the model card gives",
+    ):
+        checkpoint_sha256(tar_path, "missing.ckpt", expected)
+
+    for bad_name in ("", 123):
+        with pytest.raises(ValueError, match="non-empty string"):
+            checkpoint_sha256(tar_path, bad_name, expected)  # type: ignore[arg-type]
 
     for bad_hex in ("A" * 64, "short", 123):
         with pytest.raises(ValueError, match="64 lower-case hex"):
-            checkpoint_sha256(tar_path, bad_hex)  # type: ignore[arg-type]
+            checkpoint_sha256(tar_path, "sub/aifs.ckpt", bad_hex)  # type: ignore[arg-type]
 
     sym_tar = tmp_path / "sym.tar"
     _make_tar(sym_tar, [("aifs.ckpt", ckpt, None, None), ("link", b"", tarfile.SYMTYPE, "x")])
     with pytest.raises(ValueError):
-        checkpoint_sha256(sym_tar, expected)
+        checkpoint_sha256(sym_tar, "aifs.ckpt", expected)
+
+
+def test_checkpoint_sha256_ties_hash_to_name_and_refuses_extra_loadable(tmp_path: Path) -> None:
+    """PACK: v16 refuses swapped names, extra loadable files, and accepts publisher layout."""
+    name = "aifs-single-mse-1.1.ckpt"
+    good = b"good-checkpoint-bytes"
+    good_sha = hashlib.sha256(good).hexdigest()
+
+    swapped = tmp_path / "swapped.tar"
+    _make_tar(swapped, [(name, b"evil-bytes", None, None), ("other.ckpt", good, None, None)])
+    with pytest.raises(
+        ValueError,
+        match=f"the weights archive's {name} does not have the SHA-256 the model card gives",
+    ):
+        checkpoint_sha256(swapped, name, good_sha)
+
+    suffixes = (
+        ".ckpt",
+        ".pt",
+        ".pth",
+        ".pkl",
+        ".pickle",
+        ".bin",
+        ".joblib",
+        ".dill",
+        ".zip",
+        ".tar",
+        ".PT",
+    )
+    for idx, suffix in enumerate(suffixes):
+        extra_name = f"extra{suffix}"
+        tar_extra = tmp_path / f"extra_{idx}.tar"
+        _make_tar(tar_extra, [(name, good, None, None), (extra_name, b"extra", None, None)])
+        with pytest.raises(
+            ValueError,
+            match=f"the weights archive holds another loadable file: {extra_name}",
+        ):
+            checkpoint_sha256(tar_extra, name, good_sha)
+
+    for prefix, tag in (("", "plain"), ("./", "dotslash")):
+        pub_tar = tmp_path / f"publisher_{tag}.tar"
+        _make_tar(
+            pub_tar,
+            [
+                (f"{prefix}{name}", good, None, None),
+                (f"{prefix}README.md", b"# AIFS\n", None, None),
+                (f"{prefix}config.yaml", b"a: 1\n", None, None),
+                (f"{prefix}model.yaml", b"b: 2\n", None, None),
+                (f"{prefix}notebook.ipynb", b"{}\n", None, None),
+                (f"{prefix}assets/", b"", tarfile.DIRTYPE, None),
+                (f"{prefix}assets/diagram.png", b"png", None, None),
+            ],
+        )
+        assert checkpoint_sha256(pub_tar, name, good_sha) == good_sha
 
 
 def test_earth2_and_aifs_engines_report_input_data_times(monkeypatch: pytest.MonkeyPatch) -> None:

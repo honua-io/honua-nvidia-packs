@@ -903,20 +903,26 @@ def test_verify_rerun_returns_run_failure_and_propagates_cancellation(tmp_path: 
 
 
 def test_models_registry_matches_standard() -> None:
-    """PACK: MODELS and UNITS define the three v12 models, licences, sources, and variables."""
+    """PACK: MODELS and UNITS define the three models, licences, checkpoints, and variables."""
     assert set(MODELS) == {"fourcastnet3", "aifs_single_1_1", "gfs"}
     assert MODELS["fourcastnet3"] == Model(
-        "fourcastnet3", "era5", "apache-2.0", {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
+        "fourcastnet3",
+        "era5",
+        "apache-2.0",
+        None,
+        {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")},
     )
     assert MODELS["aifs_single_1_1"] == Model(
         "aifs_single_1_1",
         "era5",
         "cc-by-4.0",
+        "aifs-single-mse-1.1.ckpt",
         {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")},
     )
     assert MODELS["gfs"] == Model(
         None,
         "gfs",
+        None,
         None,
         {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")},
     )
@@ -1297,7 +1303,10 @@ def test_execute_refuses_unmatched_checkpoint_and_file_exists_error(
         )
     )
     assert not res_a.ok
-    assert res_a.message == "no file in the weights archive has the SHA-256 the model card gives"
+    assert res_a.message == (
+        "the weights archive's aifs-single-mse-1.1.ckpt does not have the SHA-256 the "
+        "model card gives"
+    )
     assert not (work_a / "model").exists()
 
     work_b = tmp_path / "fcn_nohash"
@@ -1317,7 +1326,7 @@ def test_execute_refuses_unmatched_checkpoint_and_file_exists_error(
     assert not (work_b / "model").exists()
 
     fake_hash = hashlib.sha256(b"wrong").hexdigest()
-    monkeypatch.setattr(engine_mod, "checkpoint_sha256", lambda _p, _e: fake_hash)
+    monkeypatch.setattr(engine_mod, "checkpoint_sha256", lambda _p, _n, _e: fake_hash)
 
     def _exists(_model: str, _weights: Path | None, _workdir: Path) -> Any:
         raise FileExistsError("model folder already exists")
@@ -1426,3 +1435,87 @@ def test_run_refuses_longitude_span_over_180_degrees(tmp_path: Path) -> None:
     )
     assert not res_edge.ok
     assert res_edge.message is not None and "span" not in res_edge.message
+
+
+def _write_tar(path: Path, files: list[tuple[str, bytes]]) -> None:
+    with tarfile.open(path, "w") as archive:
+        for name, data in files:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+
+
+def test_execute_enforces_checkpoint_name_and_extra_loadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: v16 execute rejects swapped name, extra .ckpt, and None checkpoint with no unpack."""
+    name = "aifs-single-mse-1.1.ckpt"
+    good = b"good-checkpoint"
+    good_sha = hashlib.sha256(good).hexdigest()
+    cards = load_model_cards()
+    aifs_card = cards["aifs_single_1_1"]
+    patched = dict(cards)
+    patched["aifs_single_1_1"] = aifs_card.model_copy(
+        update={"weights": aifs_card.weights.model_copy(update={"sha256": good_sha})}
+    )
+    monkeypatch.setattr(fw_mod.modelcards, "load_model_cards", lambda: patched)
+
+    swapped = tmp_path / "swapped.tar"
+    _write_tar(swapped, [(name, b"bad-checkpoint"), ("other.ckpt", good)])
+    work_swapped = tmp_path / "work_swapped"
+    work_swapped.mkdir()
+    res_swapped = execute(
+        local_context(
+            _params(model="aifs_single_1_1"),
+            {WEIGHTS_INPUT: swapped},
+            work_swapped,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_swapped.ok
+    assert res_swapped.message == (
+        f"the weights archive's {name} does not have the SHA-256 the model card gives"
+    )
+    assert list(work_swapped.iterdir()) == []
+
+    extra = tmp_path / "extra.tar"
+    _write_tar(extra, [(name, good), ("second.ckpt", b"extra")])
+    work_extra = tmp_path / "work_extra"
+    work_extra.mkdir()
+    res_extra = execute(
+        local_context(
+            _params(model="aifs_single_1_1"),
+            {WEIGHTS_INPUT: extra},
+            work_extra,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_extra.ok
+    assert res_extra.message == "the weights archive holds another loadable file: second.ckpt"
+    assert list(work_extra.iterdir()) == []
+
+    no_ckpt_models = dict(MODELS)
+    no_ckpt_models["aifs_single_1_1"] = Model(
+        "aifs_single_1_1",
+        "era5",
+        "cc-by-4.0",
+        None,
+        MODELS["aifs_single_1_1"].variables,
+    )
+    monkeypatch.setattr(fw_mod, "MODELS", no_ckpt_models)
+    work_no_ckpt = tmp_path / "work_no_ckpt"
+    work_no_ckpt.mkdir()
+    res_no_ckpt = execute(
+        local_context(
+            _params(model="aifs_single_1_1"),
+            {WEIGHTS_INPUT: extra},
+            work_no_ckpt,
+            max_total_bytes=10_000_000,
+        )
+    )
+    assert not res_no_ckpt.ok
+    assert (
+        res_no_ckpt.message
+        == "Model card aifs_single_1_1 gives no weights hash; the model cannot be run."
+    )
+    assert list(work_no_ckpt.iterdir()) == []

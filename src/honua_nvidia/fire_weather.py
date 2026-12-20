@@ -45,21 +45,19 @@ class Model:
     card: str | None
     source: str
     licence: str | None
+    checkpoint: str | None
     variables: Mapping[str, tuple[str, ...]]
 
 
-_FULL_VARS: dict[str, tuple[str, ...]] = {
-    "t2m": ("t2m",),
-    "d2m": ("d2m",),
-    "tp06": ("tp06",),
-    "ws10m": ("u10m", "v10m"),
-}
+_FULL_VARS = {"t2m": ("t2m",), "d2m": ("d2m",), "tp06": ("tp06",), "ws10m": ("u10m", "v10m")}
 MODELS: dict[str, Model] = {
     "fourcastnet3": Model(
-        "fourcastnet3", "era5", "apache-2.0", {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
+        "fourcastnet3", "era5", "apache-2.0", None, {"t2m": ("t2m",), "ws10m": ("u10m", "v10m")}
     ),
-    "aifs_single_1_1": Model("aifs_single_1_1", "era5", "cc-by-4.0", dict(_FULL_VARS)),
-    "gfs": Model(None, "gfs", None, dict(_FULL_VARS)),
+    "aifs_single_1_1": Model(
+        "aifs_single_1_1", "era5", "cc-by-4.0", "aifs-single-mse-1.1.ckpt", dict(_FULL_VARS)
+    ),
+    "gfs": Model(None, "gfs", None, None, dict(_FULL_VARS)),
 }
 
 _REQ_HEAD = "schema model run_id arm namespace variable init_at lead_hours stations clusters"
@@ -342,7 +340,7 @@ def execute(context: GpContext) -> GpResult:
         sha: str | None = None
     else:
         card = modelcards.load_model_cards().get(spec.card)
-        if card is None or card.weights.sha256 is None:
+        if card is None or card.weights.sha256 is None or spec.checkpoint is None:
             return GpResult.failed(
                 f"Model card {spec.card} gives no weights hash; the model cannot be run."
             )
@@ -350,7 +348,7 @@ def execute(context: GpContext) -> GpResult:
         if not isinstance(weights, Path) or not weights.is_file():
             return GpResult.failed(f"Missing or invalid input {WEIGHTS_INPUT!r}.")
         try:
-            sha = checkpoint_sha256(weights, card.weights.sha256)
+            sha = checkpoint_sha256(weights, spec.checkpoint, card.weights.sha256)
         except ValueError as exc:
             return _fail(exc)
     try:
