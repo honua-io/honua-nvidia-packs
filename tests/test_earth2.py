@@ -1038,3 +1038,13 @@ def test_to_predictions_refuses_bad_namespace_before_delay_and_sample_checks() -
                 clusters="not-a-map",  # type: ignore[arg-type]
                 synthetic=False,
             )
+
+
+def test_sample_converts_valid_at_overflow_to_value_error() -> None:
+    """E2: sample raises ValueError instead of OverflowError when valid_at exceeds datetime.max."""
+    ds = _make_grid(
+        times=np.array(["9999-12-31T00:00:00"], dtype="datetime64[s]"),
+        leads=np.array([24], dtype="timedelta64[h]"),
+    )
+    with pytest.raises(ValueError, match="out of datetime range"):
+        sample(ds, [Station("s1", 37.0, 237.0)], "t2m")

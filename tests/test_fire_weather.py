@@ -1519,3 +1519,36 @@ def test_execute_enforces_checkpoint_name_and_extra_loadable(
         == "Model card aifs_single_1_1 gives no weights hash; the model cannot be run."
     )
     assert list(work_no_ckpt.iterdir()) == []
+
+
+def test_execute_raises_job_cancelled_before_hashing_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: execute raises JobCancelled before hashing weights or loading any engine."""
+    weights = tmp_path / "unused.tar"
+    weights.write_bytes(b"unused")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    ctx = local_context(
+        _params(model="aifs_single_1_1"),
+        {WEIGHTS_INPUT: weights},
+        workdir,
+        max_total_bytes=10_000_000,
+    )
+    ctx.cancellation.cancel()
+    calls: list[str] = []
+
+    def _no_hash(*_args: Any, **_kwargs: Any) -> str:
+        calls.append("checkpoint_sha256")
+        raise AssertionError("checkpoint_sha256 should not be called when cancelled")
+
+    def _no_load(*_args: Any, **_kwargs: Any) -> Any:
+        calls.append("load_engine")
+        raise AssertionError("load_engine should not be called when cancelled")
+
+    monkeypatch.setattr(engine_mod, "checkpoint_sha256", _no_hash)
+    monkeypatch.setattr(engine_mod, "load_engine", _no_load)
+    with pytest.raises(JobCancelled):
+        execute(ctx)
+    assert calls == []
+    assert list(workdir.iterdir()) == []

@@ -128,8 +128,10 @@ def session_log(
 
 def write_session_log(path: Path, log: Mapping[str, Any]) -> None:
     """Write a session log mapping as UTF-8 JSON to a new .json file."""
-    if path.suffix != ".json":
-        raise ValueError("session log path must end in '.json'.")
+    if not isinstance(path, Path) or path.suffix != ".json":
+        raise ValueError("session log path must be a Path ending in '.json'.")
+    if not isinstance(log, Mapping):
+        raise ValueError("log must be a mapping.")
     version = log.get("version")
     if type(version) is not int or version != LOG_VERSION:
         raise ValueError(f"log version must be {LOG_VERSION}.")

@@ -1162,3 +1162,146 @@ def test_earth2_and_aifs_engines_report_input_data_times(monkeypatch: pytest.Mon
 
     with pytest.raises(ValueError, match="lead_time"):
         AifsEngine(_EmptyLeadModel(), lambda *_a: None, "cuda", "a" * 64).forecast(init_at, 1, 0)
+
+
+def test_earth2_engine_validates_nsteps_and_init_at_before_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PACK: Earth2Engine.forecast validates nsteps and init_at with ValueError before CUDA."""
+    cuda_calls = 0
+
+    def _is_available() -> bool:
+        nonlocal cuda_calls
+        cuda_calls += 1
+        return False
+
+    cuda_mod = types.ModuleType("torch.cuda")
+    cuda_mod.__dict__["is_available"] = _is_available
+    torch_mod = types.ModuleType("torch")
+    torch_mod.__dict__["cuda"] = cuda_mod
+    for name, mod in (
+        ("torch", torch_mod),
+        ("torch.cuda", cuda_mod),
+        ("earth2studio", types.ModuleType("earth2studio")),
+        ("earth2studio.io", types.SimpleNamespace(XarrayBackend=object)),
+        ("earth2studio.run", types.SimpleNamespace(deterministic=lambda *_a, **_k: None)),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    eng = Earth2Engine(object(), object(), "cuda")
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+    for bad_nsteps in (0, -1, True):
+        with pytest.raises(ValueError, match="nsteps"):
+            eng.forecast(init_at, bad_nsteps, 0)
+    plus_one = datetime(2026, 7, 1, 0, 0, tzinfo=timezone(timedelta(hours=1)))
+    with pytest.raises(ValueError, match="UTC"):
+        eng.forecast(plus_one, 1, 0)
+    assert cuda_calls == 0
+
+
+def test_load_engine_cleans_model_dir_on_extraction_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: load_engine removes workdir/model when extraction or model load fails."""
+    _install_stub_earth2_modules(monkeypatch, [True])
+    weights = tmp_path / "escape.tar"
+    _make_tar(weights, [("../escape.txt", b"bad", None, None)])
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    with pytest.raises(tarfile.FilterError):
+        load_engine("fourcastnet3", weights, workdir)
+    assert not (workdir / "model").exists()
+    assert not (tmp_path / "escape.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        [("sub\\evil.yaml", b"1", None, None)],
+        [("sub/a.yaml", b"1", None, None), ("sub/./a.yaml", b"2", None, None)],
+        [("sub/b.yaml", b"1", None, None), ("sub//b.yaml", b"2", None, None)],
+    ],
+)
+def test_archive_digest_refuses_backslash_nul_and_normalized_duplicates(
+    tmp_path: Path, entries: list[tuple[str, bytes, bytes | None, str | None]]
+) -> None:
+    """PACK: archive_digest refuses backslashes, NUL bytes, and normalized duplicate tar paths."""
+    tar_path = tmp_path / "bad_norm.tar"
+    _make_tar(tar_path, entries)
+    with pytest.raises(ValueError):
+        archive_digest(tar_path)
+
+    # Verify _add_member rejects embedded NUL bytes (e.g., crafted PAX headers).
+    nul_info = tarfile.TarInfo("bad\x00name.yaml")
+    with tarfile.open(tar_path, "r") as archive, pytest.raises(ValueError):
+        engine._add_member(archive, nul_info, {})
+
+
+def test_collect_aifs_dataset_fails_fast_on_duplicate_lead() -> None:
+    """PACK: _collect_aifs_dataset stops immediately when an iterator repeats a lead time."""
+    out_vars = ["d2m", "t2m", "tp06", "u10m", "v10m"]
+    t_arr = np.array(["2026-07-01T00:00:00"], dtype="datetime64[ns]")
+    lats, lons = np.array([37.0, 37.25]), np.array([237.5, 237.75])
+    yielded = 0
+
+    def _dup_forever() -> Any:
+        nonlocal yielded
+        while True:
+            yielded += 1
+            yield xr.DataArray(
+                np.ones((1, 1, len(out_vars), 2, 2)),
+                dims=("time", "lead_time", "variable", "lat", "lon"),
+                coords={
+                    "time": t_arr,
+                    "lead_time": np.array([6], dtype="timedelta64[h]"),
+                    "variable": out_vars,
+                    "lat": lats,
+                    "lon": lons,
+                },
+            )
+
+    with pytest.raises(ValueError, match="unexpected lead_time"):
+        engine._collect_aifs_dataset(_dup_forever(), 2, t_arr)
+    assert yielded == 2
+
+
+def test_aifs_engine_refuses_non_timedelta_input_lead_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PACK: AifsEngine.forecast refuses non-timedelta64 input_coords lead_time arrays."""
+    init_at = datetime(2026, 7, 1, 0, 0, tzinfo=UTC)
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+    class _IntLeadCoords:
+        coords = {
+            "variable": xr.DataArray(["t2m"]),
+            "lead_time": xr.DataArray(np.array([-6, 0], dtype=np.int64)),
+        }
+
+    class _IntLeadModel:
+        def to(self, _dev: Any) -> "_IntLeadModel":
+            return self
+
+        def input_coords(self) -> _IntLeadCoords:
+            return _IntLeadCoords()
+
+    def _stub(name: str, **attrs: Any) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__dict__.update(attrs)
+        return mod
+
+    for name, mod in (
+        ("torch", _stub("torch", cuda=_FakeCuda(), device=lambda d: d)),
+        ("earth2studio", _stub("earth2studio")),
+        ("earth2studio.run._fields", _stub("earth2studio.run._fields", map_field=lambda x, _c: x)),
+        ("earth2studio.data", _stub("earth2studio.data", fetch_data=lambda **_kw: None)),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    with pytest.raises(ValueError, match="lead_time"):
+        AifsEngine(_IntLeadModel(), lambda *_a: None, "cuda", "a" * 64).forecast(init_at, 1, 0)
