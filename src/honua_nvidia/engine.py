@@ -1,7 +1,9 @@
 """Forecast engines backed by earth2studio (FourCastNet 3, AIFS Single, and archived GFS)."""
 
 import hashlib
+import posixpath
 import re
+import shutil
 import tarfile
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -32,8 +34,7 @@ def _output_vars(model: str) -> tuple[str, ...]:
 
 
 def _utc_naive(init_at: datetime, nsteps: int | None = None) -> datetime:
-    bad_n = isinstance(nsteps, bool) or not isinstance(nsteps, int) or nsteps < 1
-    if nsteps is not None and bad_n:
+    if nsteps is not None and (type(nsteps) is not int or nsteps < 1):
         raise ValueError("nsteps must be a positive int.")
     if not isinstance(init_at, datetime) or init_at.utcoffset() not in (None, timedelta(0)):
         raise ValueError("init_at must be a datetime with UTC offset zero.")
@@ -41,9 +42,9 @@ def _utc_naive(init_at: datetime, nsteps: int | None = None) -> datetime:
 
 
 def _check_gpu_device(device: str) -> str:
-    if not isinstance(device, str) or not device.strip() or device.strip().lower() == "cpu":
-        raise ValueError("device must be a non-empty non-CPU device string.")
-    return device
+    if isinstance(device, str) and device.strip() and device.strip().lower() != "cpu":
+        return device
+    raise ValueError("device must be a non-empty non-CPU device string.")
 
 
 def _to_host_numpy(obj: Any) -> np.ndarray[Any, Any]:
@@ -56,9 +57,9 @@ def _to_host_numpy(obj: Any) -> np.ndarray[Any, Any]:
         out = raw.get()
     else:
         raise TypeError(f"unsupported forecast array type: {type(raw).__name__}.")
-    if not isinstance(out, np.ndarray):
-        raise TypeError(f"host transfer returned {type(out).__name__}, expected numpy.ndarray.")
-    return out
+    if isinstance(out, np.ndarray):
+        return out
+    raise TypeError(f"host transfer returned {type(out).__name__}, expected numpy.ndarray.")
 
 
 class _DigestSource:
@@ -107,7 +108,7 @@ def _collect_aifs_dataset(iterator: Any, nsteps: int, t_arr: np.ndarray[Any, Any
             raise ValueError("AIFS iterator yielded an empty or missing lead_time.")
         if lead <= zero:
             continue
-        if lead > max_lead:
+        if lead > max_lead or lead != np.timedelta64((len(leads) + 1) * STEP_HOURS, "h"):
             raise ValueError(f"AIFS iterator yielded unexpected lead_time {lead!r}.")
         sub = y.sel(variable=list(out_vars))
         coords = {d: np.asarray(sub.coords[d].values) for d in sub.dims if d in sub.coords}
@@ -139,11 +140,11 @@ class Earth2Engine:
         self._model, self._source, self._device = model, source, _check_gpu_device(device)
 
     def forecast(self, init_at: datetime, nsteps: int, seed: int) -> Forecast:
+        start, w = _utc_naive(init_at, nsteps), _DigestSource(self._source)
         from earth2studio.io import XarrayBackend
         from earth2studio.run import deterministic
 
-        dev = _require_cuda().device(self._device)
-        start, w, b = _utc_naive(init_at), _DigestSource(self._source), XarrayBackend()
+        dev, b = _require_cuda().device(self._device), XarrayBackend()
         u = start.replace(tzinfo=UTC)
         self._model.set_rng(seed)
         c = OrderedDict({"variable": np.array(_output_vars("fourcastnet3"))})
@@ -166,10 +167,12 @@ class AifsEngine:
         model = self._model.to(dev := _require_cuda().device(self._device))
         ic, t_arr = model.input_coords(), np.array([start], dtype="datetime64[ns]")
         wrapped = _DigestSource(self._source, self._static_digest.encode("ascii"))
-        v_arr, l_arr = ic.coords["variable"].values, ic.coords["lead_time"].values
-        u, l_us = start.replace(tzinfo=UTC), [np.timedelta64(x, "us") for x in np.atleast_1d(l_arr)]
+        l_np = np.atleast_1d(ic.coords["lead_time"].values)
+        ok_t = l_np.size > 0 and np.issubdtype(l_np.dtype, np.timedelta64)
+        l_us = [np.timedelta64(x, "us") for x in l_np] if ok_t else []
         if not l_us or any(np.isnat(d) for d in l_us):
             raise ValueError("AIFS input_coords lead_time is empty or invalid.")
+        u, v_arr, l_arr = start.replace(tzinfo=UTC), ic.coords["variable"].values, l_np
         t0, t1 = (u + timedelta(microseconds=int(f(l_us).astype("int64"))) for f in (min, max))
         x = fetch_data(source=wrapped, time=t_arr, variable=v_arr, lead_time=l_arr, device=dev)
         ds = _collect_aifs_dataset(model.create_iterator(map_field(x, ic)), nsteps, t_arr)
@@ -192,10 +195,9 @@ class GfsEngine:
 
 
 def _aifs_static_digest(model: Any) -> str:
-    h = hashlib.sha256()
-    parts = (model.invariants, model.interpolation_matrix.values())
-    for tensor in (*parts, model.inverse_interpolation_matrix.values()):
-        h.update(np.ascontiguousarray(tensor.detach().cpu().numpy()).tobytes())
+    h, p = hashlib.sha256(), (model.invariants, model.interpolation_matrix.values())
+    for t in (*p, model.inverse_interpolation_matrix.values()):
+        h.update(np.ascontiguousarray(t.detach().cpu().numpy()).tobytes())
     return h.hexdigest()
 
 
@@ -213,30 +215,29 @@ def load_engine(model: str, weights: Path | None, workdir: Path) -> Engine:
         return GfsEngine(GFS_FX(cache=False, verbose=False))
     if not isinstance(weights, Path) or not weights.is_file():
         raise ValueError("weights must be a Path to an existing tar file.")
-    folder = workdir / "model"
-    if folder.exists() or folder.is_symlink():
+    if (folder := workdir / "model").exists() or folder.is_symlink():
         raise FileExistsError(f"model folder already exists: {folder}")
     _require_cuda()
-    with tarfile.open(weights, "r:*") as archive:
-        folder.mkdir(exist_ok=False)
-        archive.extractall(folder, filter="data")
-    from earth2studio.data import ARCO
-    from earth2studio.models.auto import Package
+    folder.mkdir(exist_ok=False)
+    try:
+        with tarfile.open(weights, "r:*") as archive:
+            archive.extractall(folder, filter="data")
+        from earth2studio.data import ARCO
+        from earth2studio.models.auto import Package
+        from earth2studio.models.px import AIFS, FCN3
 
-    src = ARCO(cache=False, verbose=False)
-    if model == "fourcastnet3":
-        from earth2studio.models.px import FCN3
-
-        return Earth2Engine(FCN3.load_model(Package(str(folder))), src, "cuda")
-    from earth2studio.models.px import AIFS
-
-    loaded = AIFS.load_model(Package(str(folder)))
-    return AifsEngine(loaded, src, "cuda", _aifs_static_digest(loaded))
+        src, pkg = ARCO(cache=False, verbose=False), Package(str(folder))
+        if model == "fourcastnet3":
+            return Earth2Engine(FCN3.load_model(pkg), src, "cuda")
+        return AifsEngine((ld := AIFS.load_model(pkg)), src, "cuda", _aifs_static_digest(ld))
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def _add_member(archive: tarfile.TarFile, member: tarfile.TarInfo, out: dict[str, str]) -> None:
     name = raw = member.name
-    if raw.startswith("/") or "\n" in raw or "\r" in raw or ".." in raw.split("/"):
+    if raw.startswith("/") or any(c in raw for c in "\n\r\x00\\") or ".." in raw.split("/"):
         raise ValueError(f"invalid tar member name: {raw!r}.")
     if member.isdir():
         return
@@ -246,10 +247,10 @@ def _add_member(archive: tarfile.TarFile, member: tarfile.TarInfo, out: dict[str
         name = name[2:]
     if not name or name == "." or name.startswith("/"):
         raise ValueError(f"invalid tar member name: {raw!r}.")
-    if name in out or (stream := archive.extractfile(member)) is None:
+    if (name := posixpath.normpath(name)) in out or (stream := archive.extractfile(member)) is None:
         raise ValueError(f"duplicate or unreadable tar member: {name!r}.")
-    h = hashlib.sha256()
     with stream:
+        h = hashlib.sha256()
         while chunk := stream.read(65536):
             h.update(chunk)
     out[name] = h.hexdigest()
@@ -276,12 +277,11 @@ def archive_digest(weights: Path) -> str:
 
 
 def checkpoint_sha256(archive: Path, name: str, expected: str) -> str:
-    if not isinstance(name, str) or not name:
+    if not (isinstance(name, str) and name):
         raise ValueError("checkpoint name must be a non-empty string.")
     if not isinstance(expected, str) or _HEX64_RE.fullmatch(expected) is None:
         raise ValueError("expected must be 64 lower-case hex characters.")
-    digests = _scan_archive(archive)
-    if digests.get(name) != expected:
+    if (digests := _scan_archive(archive)).get(name) != expected:
         msg = f"the weights archive's {name} does not have the SHA-256 the model card gives"
         raise ValueError(msg)
     for member in sorted(digests):

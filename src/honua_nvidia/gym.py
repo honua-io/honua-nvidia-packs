@@ -162,8 +162,8 @@ def _build_steps(calls: Sequence[Call]) -> tuple[scenarios.Step, ...] | None:
 def _check_answer_report(session: steps.Session, final_text: str, bundle_out: object) -> bool:
     if not isinstance(bundle_out, str):
         return False
-    answer_name = f"answer-{hashlib.sha256(final_text.encode('utf-8')).hexdigest()[:16]}.md"
     try:
+        answer_name = f"answer-{hashlib.sha256(final_text.encode('utf-8')).hexdigest()[:16]}.md"
         answer_path = session.workspace.resolve(answer_name)
         with answer_path.open("x", encoding="utf-8", newline="") as handle:
             handle.write(final_text)

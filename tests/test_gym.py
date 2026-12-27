@@ -647,3 +647,12 @@ def test_score_checks_report_against_last_good_bundle(tmp_path: Path) -> None:
     )
     assert got_two.reward == 0.0
     assert "ANSWER_UNSUPPORTED" in got_two.reasons
+
+
+def test_score_returns_answer_unsupported_for_lone_surrogate_final_text(tmp_path: Path) -> None:
+    """GYM: score records ANSWER_UNSUPPORTED instead of crashing on lone UTF-16 surrogates."""
+    task = _tasks_by_id()["demo-clean"]
+    calls = _scenario_calls("follows-the-six-steps")
+    got = score(task, calls, "SUPERIOR \ud800", tmp_path, clock=_clock)
+    assert got.reward == 0.0
+    assert got.reasons == ("ANSWER_UNSUPPORTED",)

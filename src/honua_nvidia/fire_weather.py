@@ -330,6 +330,7 @@ def execute(context: GpContext) -> GpResult:
         req = parse_request(context.params)
     except ValueError as exc:
         return _fail(exc)
+    context.cancellation.raise_if_cancelled()
     spec = MODELS[req.model]
     from honua_nvidia.engine import checkpoint_sha256, load_engine
 

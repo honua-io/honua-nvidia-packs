@@ -230,7 +230,11 @@ def sample(data: xr.Dataset, stations: Sequence[Station], variable: str) -> tupl
                 val = float(grid[t_i, l_i, lat_i, lon_i])
                 if not math.isfinite(val):
                     raise ValueError(f"non-finite value sampled for station {st.id!r}.")
-                out.append(Sample(st.id, init_at, init_at + timedelta(hours=lead_h), lead_h, val))
+                try:
+                    valid_at = init_at + timedelta(hours=lead_h)
+                except OverflowError as exc:
+                    raise ValueError("valid_at is out of datetime range.") from exc
+                out.append(Sample(st.id, init_at, valid_at, lead_h, val))
     return tuple(out)
 
 

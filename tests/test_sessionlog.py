@@ -374,3 +374,13 @@ def test_write_session_log_refuses_non_finite_numbers(tmp_path: Path, bad_value:
     with pytest.raises(ValueError):
         write_session_log(target, log)
     assert not target.exists()
+
+
+def test_write_session_log_refuses_non_path_and_non_mapping(tmp_path: Path) -> None:
+    """GYM: write_session_log raises ValueError for a string path or non-mapping log."""
+    target = tmp_path / "valid.json"
+    with pytest.raises(ValueError, match="Path"):
+        write_session_log(str(target), {"version": LOG_VERSION})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="mapping"):
+        write_session_log(target, ["not-a-mapping"])  # type: ignore[arg-type]
+    assert not target.exists()
