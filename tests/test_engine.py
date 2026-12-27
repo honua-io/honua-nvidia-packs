@@ -1305,3 +1305,29 @@ def test_aifs_engine_refuses_non_timedelta_input_lead_time(
 
     with pytest.raises(ValueError, match="lead_time"):
         AifsEngine(_IntLeadModel(), lambda *_a: None, "cuda", "a" * 64).forecast(init_at, 1, 0)
+
+
+def test_load_engine_does_not_delete_model_dir_when_mkdir_races(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PACK: load_engine preserves workdir/model if mkdir raises FileExistsError in a race."""
+    _install_stub_earth2_modules(monkeypatch, [True])
+    weights = tmp_path / "ok.tar"
+    _make_tar(weights, [("a.bin", b"ok", None, None)])
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    folder = workdir / "model"
+    sentinel = folder / "keep.txt"
+    orig_mkdir = Path.mkdir
+
+    def _racing_mkdir(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self == folder:
+            orig_mkdir(self)
+            sentinel.write_text("do not delete", encoding="utf-8")
+            raise FileExistsError(f"race: {self}")
+        orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _racing_mkdir)
+    with pytest.raises(FileExistsError, match="race"):
+        load_engine("fourcastnet3", weights, workdir)
+    assert sentinel.read_text(encoding="utf-8") == "do not delete"

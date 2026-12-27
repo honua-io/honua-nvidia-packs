@@ -218,8 +218,8 @@ def load_engine(model: str, weights: Path | None, workdir: Path) -> Engine:
     if (folder := workdir / "model").exists() or folder.is_symlink():
         raise FileExistsError(f"model folder already exists: {folder}")
     _require_cuda()
+    folder.mkdir(exist_ok=False)
     try:
-        folder.mkdir(exist_ok=False)
         with tarfile.open(weights, "r:*") as archive:
             archive.extractall(folder, filter="data")
         from earth2studio.data import ARCO
